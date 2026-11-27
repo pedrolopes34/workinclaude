@@ -12,11 +12,11 @@ pelas classes do MapBiomas Cobertura Coleção 10.1 nos 63 municípios da pesqui
 
 ## Como rodar
 1. Abra `estratificacao_cobertura.ipynb` no Colab com a conta onde estão os dados da pesquisa.
-2. Preencha `GEE_PROJECT` (seção 0.2) e os asset IDs da Cobertura Col. 10.1 e do Fogo Col. 4 mensal (seção 0.3),
-   conferindo no catálogo oficial do MapBiomas. Eles ficam em branco de propósito.
+2. `GEE_PROJECT` e os asset IDs (Cobertura Col. 10.1 e Fogo Col. 4 mensal) já vêm preenchidos (fonte: toolkit oficial
+   `mapbiomas/user-toolkit`); o notebook confere bandas, valores e agosto contra o raster da Tabela.
 3. Rode tudo. Na seção 3.4 o notebook para uma única vez e pede `CONFIRMO_MAPEAMENTO_D4 = True`, depois de você
    conferir como a função original de permutação é chamada.
-4. Saídas: `03_resultados/estratificacao_cobertura_premio_mapbiomas/` no Drive (pasta nova). Nada existente é alterado.
+4. Saídas: `Vida acadêmica /Pesquisa_Cientifica_Fev26Out27/04_Resultados_dos_Codigos/estratificacao_cobertura_premio_mapbiomas/` no Drive (pasta nova). Nada existente é alterado.
 
 Cada etapa grava em disco e é retomável: se o Colab cair, rode de novo do início.
 

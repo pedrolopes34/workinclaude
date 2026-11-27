@@ -8,7 +8,7 @@
 # ## Regras deste notebook
 # 1. **Não altera nada que já existe.** Nenhum arquivo, planilha, raster ou resultado anterior é sobrescrito.
 #    Tudo o que este notebook grava vai para uma pasta nova:
-#    `03_resultados/estratificacao_cobertura_premio_mapbiomas/` (dentro da pasta da pesquisa no Drive).
+#    `04_Resultados_dos_Codigos/estratificacao_cobertura_premio_mapbiomas/` (dentro da pasta da pesquisa no Drive).
 # 2. **Não inventa dado.** Se um insumo não é encontrado, o município sai daquela etapa e o motivo vai para
 #    `07_checagens/exclusoes.csv`. Se faltar algo estrutural (asset, legenda), a célula para com uma mensagem.
 # 3. **Reusa os mesmos insumos da Tabela Final Holística**: `tarefa3_*_limiar027.csv` + `tarefa3_*_fase4_rodada6.csv`,
@@ -83,7 +83,7 @@ print(json.dumps(VERSOES, indent=2))
 # **Preencha `GEE_PROJECT`** com o ID do seu projeto Cloud registrado no Earth Engine.
 
 # %%
-GEE_PROJECT = ''   # <PREENCHER> ID do projeto Google Cloud com Earth Engine habilitado
+GEE_PROJECT = 'concrete-bloom-374223'   # projeto GEE da pesquisa (CONTEXTO_PROJETO.md, armadilha nº 1)
 
 EM_COLAB = 'google.colab' in sys.modules
 if EM_COLAB and not os.path.isdir('/content/gdrive/MyDrive'):
@@ -116,8 +116,12 @@ print('[GEE] inicializado no projeto', GEE_PROJECT)
 # oficial da Coleção 10 (CSV/XLSX, mesma página do MapBiomas) e indique o caminho em `CAMINHO_LEGENDA_OFICIAL`.
 
 # %%
-ASSET_COBERTURA_COL10_1 = ''        # <PREENCHER no catálogo oficial> ee.Image, bandas classification_<ano>
-ASSET_FOGO_COL4_MENSAL  = ''        # <PREENCHER no catálogo oficial> ee.Image, 1 banda/ano, pixel = mês
+# Fonte dos dois IDs: toolkit oficial do MapBiomas, github.com/mapbiomas/user-toolkit, arquivos
+# data/collections-lulc.js ('mapbiomas-brazil' → 'collection-10.1' → 'integration') e
+# data/collections-fire.js ('mapbiomas-brazil' → 'collection-4.0' → 'monthly_burned'). Lidos em 27/11/2026.
+# A seção 4.1 confere bandas e valores, e a 4.5 confere agosto contra o raster da Tabela.
+ASSET_COBERTURA_COL10_1 = 'projects/mapbiomas-public/assets/brazil/lulc/collection10_1/mapbiomas_brazil_collection10_1_coverage_v1'
+ASSET_FOGO_COL4_MENSAL  = 'projects/mapbiomas-public/assets/brazil/fire/collection4/mapbiomas_fire_collection4_monthly_burned_v1'
 BANDA_FOGO_MENSAL_2024  = ''        # vazio = detecta automaticamente a banda de 2024 (e mostra qual escolheu)
 BANDAS_COBERTURA        = {2023: '', 2024: ''}   # vazio = detecta 'classification_2023/2024'
 CAMINHO_LEGENDA_OFICIAL = ''        # opcional: caminho no Drive para a legenda oficial da Coleção 10
@@ -160,23 +164,39 @@ ROTULO_NEGATIVO = 'sem agrupamento em agosto de 2024'   # D3
 MYDRIVE = Path('/content/gdrive/MyDrive')
 
 def _norm_casefold(s):
-    return unicodedata.normalize('NFC', s).casefold()
+    """Compara nomes de pasta ignorando acento composto/decomposto, maiúsculas e espaços nas pontas."""
+    return unicodedata.normalize('NFC', s).strip().casefold()
+
+NOME_PASTA_PESQUISA = 'Pesquisa_Cientifica_Fev26Out27'
 
 def localizar_base():
-    for cand in (MYDRIVE / 'Vida academica' / 'Pesquisa_Cientifica_Fev26Out27',
-                 MYDRIVE / 'Vida acadêmica' / 'Pesquisa_Cientifica_Fev26Out27',
-                 MYDRIVE / 'Pesquisa_Cientifica_Fev26Out27'):
-        if cand.is_dir():
-            return cand
+    """Acha a pasta da pesquisa no MyDrive. No Drive do Pedro o caminho é
+    'MyDrive/Vida acadêmica /Pesquisa_Cientifica_Fev26Out27' (com espaço no fim de 'Vida acadêmica ')."""
+    # 1) um nível abaixo de qualquer pasta "Vida acadêmica" (com ou sem acento/espaço)
     for item in os.listdir(MYDRIVE):
-        if _norm_casefold(item) == _norm_casefold('Vida acadêmica'):
-            cand = MYDRIVE / item / 'Pesquisa_Cientifica_Fev26Out27'
-            if cand.is_dir():
-                return cand
-    raise FileNotFoundError('Pasta base da pesquisa (Pesquisa_Cientifica_Fev26Out27) não encontrada no MyDrive.')
+        if _norm_casefold(item) in (_norm_casefold('Vida acadêmica'), _norm_casefold('Vida academica')):
+            for sub in os.listdir(MYDRIVE / item):
+                if _norm_casefold(sub) == _norm_casefold(NOME_PASTA_PESQUISA) and (MYDRIVE / item / sub).is_dir():
+                    return MYDRIVE / item / sub
+    # 2) direto na raiz
+    if (MYDRIVE / NOME_PASTA_PESQUISA).is_dir():
+        return MYDRIVE / NOME_PASTA_PESQUISA
+    # 3) busca até 3 níveis de profundidade
+    for raiz, dirs, _ in os.walk(MYDRIVE):
+        if raiz.count(os.sep) - str(MYDRIVE).count(os.sep) >= 3:
+            dirs[:] = []
+            continue
+        for d in dirs:
+            if _norm_casefold(d) == _norm_casefold(NOME_PASTA_PESQUISA):
+                return Path(raiz) / d
+    raise FileNotFoundError(f'Pasta {NOME_PASTA_PESQUISA} não encontrada no MyDrive.')
 
 BASE = localizar_base()
-OUT = BASE / '03_resultados' / 'estratificacao_cobertura_premio_mapbiomas'
+# Os resultados numerados da pesquisa (12_validacao_iou_jaccard, 19_tabela_final_holistica...) ficam em
+# 04_Resultados_dos_Codigos; a pasta nova desta análise fica ao lado deles.
+_PASTA_RES = next((BASE / d for d in os.listdir(BASE) if _norm_casefold(d) == _norm_casefold('04_Resultados_dos_Codigos')),
+                  BASE / '04_Resultados_dos_Codigos')
+OUT = _PASTA_RES / 'estratificacao_cobertura_premio_mapbiomas'
 SUB = {k: OUT / k for k in ['00_config', '01_municipios', '02_clusters', '03_permutacao', '04_gee',
                             '05_zonas', '06_validacao_visual', '07_checagens', '08_figuras', '_marcadores']}
 for p in SUB.values():
@@ -1131,7 +1151,13 @@ if not ARQ_CHK_AGO.exists() or 'chk_agosto' in FORCAR:
                        'iou': (m8 & bruto)[dom].sum() / u if u else np.nan,
                        'pct_pixels_iguais': 100 * (m8 == bruto)[dom].mean() if dom.any() else np.nan})
     pd.DataFrame(linhas).to_csv(ARQ_CHK_AGO, index=False)
-print(pd.read_csv(ARQ_CHK_AGO).describe().round(4).to_string())
+_chk = pd.read_csv(ARQ_CHK_AGO)
+print(_chk.describe().round(4).to_string())
+registrar_decisao('chk_fogo_mensal_agosto', f'Agosto do asset mensal × raster bruto da Tabela: IoU mediano '
+                                            f'{_chk["iou"].median():.4f}, mínimo {_chk["iou"].min():.4f}.')
+if _chk['iou'].median() < 0.95:
+    raise RuntimeError('[4.5] Agosto do asset mensal não coincide com o MapBiomasFogo_bruto_*_ago2024 da Tabela '
+                       f'(IoU mediano {_chk["iou"].median():.3f}). O asset mensal informado não parece ser o mesmo produto.')
 
 # %% [markdown]
 # ## 5. Zonas Z1–Z4, composição por classe e estatísticas
