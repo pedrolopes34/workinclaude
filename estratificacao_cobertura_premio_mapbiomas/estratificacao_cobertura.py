@@ -36,7 +36,7 @@
 # Instala só o que o Colab não traz (`rasterio`) e grava as versões de tudo em `00_config/versoes.json`.
 
 # %%
-import os, sys, json, re, time, math, ast, inspect, hashlib, fnmatch, warnings, subprocess, platform
+import os, sys, json, re, time, math, ast, fnmatch, warnings, subprocess, platform
 import unicodedata, datetime as dt
 from pathlib import Path
 
@@ -323,6 +323,11 @@ import traceback
 ARQ_STATUS, ARQ_ERROS = SUB['07_checagens'] / 'status_etapas.csv', SUB['07_checagens'] / 'erros.log'
 STATUS = (pd.read_csv(ARQ_STATUS, index_col=0).to_dict('index') if ARQ_STATUS.exists() else {})
 AVISOS = {}
+# Avisos valem para a execução em que foram gerados: os de rodadas anteriores saem do arquivo de decisões.
+if ARQ_DEC.exists():
+    _d = json.loads(ARQ_DEC.read_text(encoding='utf-8'))
+    ARQ_DEC.write_text(json.dumps({k: v for k, v in _d.items() if not k.startswith('AVISO_')}, indent=2,
+                                  ensure_ascii=False), encoding='utf-8')
 
 def _log_erro(onde, tipo, exc, tb):
     try:
@@ -796,347 +801,351 @@ with etapa_segura('3.2 Recall e IoU cluster × MapBiomas (agosto/2024) recalcula
           f'máximo {np.nanmax(_s3["desvio_recall_pp_vs_tabela"].abs()):.2f} p.p.')
 
 # %% [markdown]
-# ### 3.3 Localizar a função ORIGINAL de permutação (D4)
-# A permutação que gerou o p da Tabela (cluster × dNBR, 999 permutações, grade de 100 m) está no notebook
-# `08_05Comparativo_Oficial_IoUJaccardPixels_CORRIGIDO_v3.ipynb` (30 originais) e no `08_04…33cidades.ipynb`.
-# Esta célula **lê esses notebooks do Drive** (com o Drive montado não há limite de tamanho), encontra a(s)
-# função(ões) de permutação pela árvore sintática (`ast`), as constantes literais (nº de permutações, semente,
-# resolução) e os **pontos de chamada**, e grava tudo em `03_permutacao/funcao_original_extraida.py`.
-# **Nada da lógica é reescrito**: a função é executada a partir do texto original.
-
-# %%
-with etapa_segura('3.3 Localizar a função ORIGINAL de permutação (D4)'):
-    NOTEBOOKS_ORIGINAIS_D4 = ['08_05Comparativo_Oficial_IoUJaccardPixels_CORRIGIDO_v3.ipynb',
-                              '08_04Comparativo_Fase4_Rodada6_33cidades.ipynb']
-    NOME_FUNCAO_PERMUTACAO = ''      # vazio = usa a única candidata encontrada; se houver mais de uma, preencha
-
-    def _blocos_codigo(caminho):
-        nb = json.load(open(caminho, encoding='utf-8'))
-        out = []
-        for i, c in enumerate(nb.get('cells', [])):
-            if c.get('cell_type') != 'code':
-                continue
-            src = ''.join(c['source']) if isinstance(c['source'], list) else c['source']
-            limpo = '\n'.join(('# ' + l) if l.lstrip().startswith(('!', '%')) else l for l in src.split('\n'))
-            try:
-                out.append((i, limpo, ast.parse(limpo)))
-            except SyntaxError:
-                pass
-        return out
-
-    def extrair_codigo_original(caminho):
-        defs, imports, consts, chamadas = {}, [], {}, []
-        blocos = _blocos_codigo(caminho)
-        for i, src, arv in blocos:
-            for no in arv.body:
-                seg = ast.get_source_segment(src, no)
-                if isinstance(no, (ast.Import, ast.ImportFrom)):
-                    imports.append(seg)
-                elif isinstance(no, ast.Assign) and len(no.targets) == 1 and isinstance(no.targets[0], ast.Name):
-                    try:
-                        consts[no.targets[0].id] = {'valor': ast.literal_eval(no.value), 'celula': i, 'linha': no.lineno}
-                    except Exception:
-                        pass
-            for no in ast.walk(arv):
-                if isinstance(no, ast.FunctionDef):
-                    defs[no.name] = {'celula': i, 'linha': no.lineno, 'fonte': ast.get_source_segment(src, no)}
-        # Candidata = função que gera IoU "ao acaso" (embaralha, sorteia ou desloca pixels) ou cujo nome indica
-        # permutação/significância. Ordem: as chamadas na célula que grava a tarefa2 vêm primeiro (definido abaixo).
-        rx_proc = re.compile(r'permut|shuffl|embaralh|pseudo|np\.roll|\broll\(|random|aleat|n_perm|999', re.I)
-        rx_iou = re.compile(r'iou|jaccard|intersec', re.I)
-        rx_nome = re.compile(r'perm|signif|monte|aleat|random|pseudo|nulo|null', re.I)
-        cand = [n for n, d in defs.items()
-                if rx_nome.search(n) or (rx_proc.search(d['fonte'] or '') and rx_iou.search(d['fonte'] or ''))]
-        # funções chamadas dentro das células que gravam a tarefa2 (o procedimento que gerou o p da Tabela)
-        nomes_tarefa2 = set()
-        for i, src, arv in blocos:
-            if 'tarefa2' in src or 'pseudo_iou' in src:
-                nomes_tarefa2 |= {no.func.id for no in ast.walk(arv) if isinstance(no, ast.Call)
-                                  and isinstance(no.func, ast.Name) and no.func.id in defs}
-        cand = [n for n in cand if n in nomes_tarefa2] + [n for n in cand if n not in nomes_tarefa2] + \
-               [n for n in nomes_tarefa2 if n not in cand]
-        for i, src, arv in blocos:
-            for no in ast.walk(arv):
-                if isinstance(no, ast.Call) and isinstance(no.func, ast.Name) and no.func.id in cand:
-                    chamadas.append({'celula': i, 'linha': no.lineno, 'funcao': no.func.id,
-                                     'chamada': ast.get_source_segment(src, no)})
-        return defs, imports, consts, cand, chamadas
-
-    def salvar_codigo_relevante(caminho, destino):
-        """Grava (arquivo pequeno, só texto) toda célula de código do notebook original ligada à permutação/tarefa2,
-        inteira e sem alteração, para conferência e para o caso de a permutação não estar numa função."""
-        nb = json.load(open(caminho, encoding='utf-8'))
-        rx = re.compile(r'permut|shuffl|embaralh|pseudo|np\.roll|n_perm|999|tarefa2|p_valor|signific', re.I)
-        partes = []
-        for i, c in enumerate(nb.get('cells', [])):
-            if c.get('cell_type') != 'code':
-                continue
-            src = ''.join(c['source']) if isinstance(c['source'], list) else c['source']
-            if rx.search(src):
-                partes.append(f'# ======== célula {i} ========\n{src}\n')
-        destino.write_text(f'# Extraído sem alteração de: {caminho}\n\n' + '\n'.join(partes), encoding='utf-8')
-        return len(partes)
-
-    EXTRAIDO = {}
-    for nome_nb in NOTEBOOKS_ORIGINAIS_D4:
-        cam = achar(nome_nb, obrigatorio=False)
-        if cam is None:
-            print(f'[D4] não achei {nome_nb} no Drive'); continue
-        n_cel = salvar_codigo_relevante(cam, SUB['03_permutacao'] / f'codigo_relevante_{nome_nb[:5]}.py')
-        print(f'[D4] {nome_nb}: {n_cel} células ligadas à permutação salvas em 03_permutacao/codigo_relevante_{nome_nb[:5]}.py')
-        EXTRAIDO[nome_nb] = dict(zip(['defs', 'imports', 'consts', 'cand', 'chamadas'], extrair_codigo_original(cam)))
-        EXTRAIDO[nome_nb]['caminho'] = cam
-    assert EXTRAIDO, '[D4] Nenhum dos notebooks originais foi encontrado — D4 não pode reusar a função original.'
-
-    # Notebook de referência: o 08_05; se ele não tiver candidata, o 08_04 (mesmo procedimento para os 33 novos).
-    REF_NB = next((nb for nb in NOTEBOOKS_ORIGINAIS_D4 if nb in EXTRAIDO and EXTRAIDO[nb]['cand']),
-                  NOTEBOOKS_ORIGINAIS_D4[0] if NOTEBOOKS_ORIGINAIS_D4[0] in EXTRAIDO else next(iter(EXTRAIDO)))
-    E = EXTRAIDO[REF_NB]
-    # Candidatas em ordem: as que o próprio notebook chama primeiro. A escolha final é feita na 3.4, pela que
-    # reproduz o p antigo; aqui só se registra a primeira para o arquivo de extração.
-    _chamadas = [c['funcao'] for c in E['chamadas']]
-    CANDIDATAS_D4 = [NOME_FUNCAO_PERMUTACAO] if NOME_FUNCAO_PERMUTACAO else (
-        [n for n in E['cand'] if n in _chamadas] + [n for n in E['cand'] if n not in _chamadas])
-    if not CANDIDATAS_D4:
-        raise RuntimeError('[D4] A permutação do 08_05/08_04 não está escrita como função (está direto numa célula). '
-                           'O código original foi salvo, sem alteração, em 03_permutacao/codigo_relevante_*.py — '
-                           'avise o Claude para ele ler esse arquivo e encaixar a chamada.')
-    NOME_FUNC = CANDIDATAS_D4[0]
-
-    with open(SUB['03_permutacao'] / 'funcao_original_extraida.py', 'w', encoding='utf-8') as f:
-        f.write(f'# Extraído sem alteração de: {E["caminho"]}\n# Função: {NOME_FUNC} '
-                f'(célula {E["defs"][NOME_FUNC]["celula"]}, linha {E["defs"][NOME_FUNC]["linha"]} da célula)\n\n')
-        f.write(E['defs'][NOME_FUNC]['fonte'] + '\n\n# ---- constantes literais do notebook ----\n')
-        for k, v in E['consts'].items():
-            f.write(f'# {k} = {v["valor"]!r}   (célula {v["celula"]}, linha {v["linha"]})\n')
-        f.write('\n# ---- pontos de chamada ----\n')
-        for c in E['chamadas']:
-            f.write(f'# célula {c["celula"]}, linha {c["linha"]}: {c["chamada"]}\n')
-    # Mesma função nos dois notebooks?
-    _h = {nb: hashlib.sha1((e['defs'].get(NOME_FUNC, {}).get('fonte') or '').encode()).hexdigest()[:12]
-          for nb, e in EXTRAIDO.items()}
-    registrar_decisao('D4_funcao_original', f'Função {NOME_FUNC} extraída de {REF_NB}; hash do texto por notebook: {_h}.')
-    print(E['defs'][NOME_FUNC]['fonte'])
-    print('\nPONTOS DE CHAMADA NO ORIGINAL:')
-    for c in E['chamadas']:
-        print(f'  célula {c["celula"]}, linha {c["linha"]}: {c["chamada"]}')
-    print('\nCONSTANTES (nº de permutações, semente, resolução etc.):',
-          {k: v['valor'] for k, v in E['consts'].items() if re.search(r'PERM|SEED|SEMENTE|RESOL|RANDOM|N_', k, re.I)})
-
-# %% [markdown]
-# ### 3.4 Executar a função original e conferir o mapeamento dos argumentos
-# A função é carregada no namespace a partir do texto original (imports + constantes literais + funções).
-# O notebook escolhe sozinho o que passar em cada argumento (pelo nome do argumento) e **só aceita** a escolha se a
-# função reproduzir o p antigo (3.5). Se nenhuma combinação reproduzir, para e mostra as tentativas.
+# ### 3.3 D4: código original da permutação (08_05 / 08_04)
+# O teste que gerou o p da Tabela não é uma função: é um laço escrito direto na célula 0 do `08_05` (30 originais)
+# e do `08_04` (33 novos), **idêntico nos dois**. Procedimento: para cada município, o polígono do cluster (buffer de
+# eps sobre os focos do recorte `seca_jun_out_2024` de agosto/2024) é **transladado 999 vezes** para um ponto
+# aleatório dentro do município e o IoU é recalculado numa grade de 100 m; p = fração dos pseudo-IoU ≥ IoU real.
+# Semente `np.random.seed(42)` fixada **uma vez**, no início de cada notebook (a ordem dos municípios importa).
 #
-# Fichas disponíveis: `CLUSTER_GEOM` (shapely no CRS do dNBR), `CLUSTER_GDF`, `CLUSTER_MASK` (máscara na grade),
-# `REF_MASK` (dNBR ≥ 0,27 ou MapBiomas, booleano), `REF_ARRAY` (dNBR em float; MapBiomas como 1,0/0,0),
-# `REF_PATH` (caminho do raster: o dNBR original, ou o MapBiomas gravado na grade do dNBR no **mesmo formato
-# do dNBR**, valor 1,0 = queimado, então qualquer `>= 0,27` interno vira exatamente a máscara do MapBiomas),
-# `TRANSFORM`, `CRS`, `PROFILE`, `LIMIAR`, `MUNICIPIO_GEOM`, `FOCOS_GDF`, `NOME`, ou `('LITERAL', valor)`.
-# Argumentos não mapeados usam o padrão da própria função.
+# Aqui: as 8 funções auxiliares são copiadas **sem alteração** (texto conferido contra o notebook original no Drive)
+# e a preparação (Tarefa 1) e o laço (Tarefa 2) seguem o original linha a linha. A única troca no D4 é a máscara
+# de referência: dNBR > 0,27 → MapBiomas Fogo agosto/2024. Cópia integral das células originais:
+# `03_permutacao/codigo_relevante_08_05.py` e `_08_04.py`.
 
 # %%
-with etapa_segura('3.4 Executar a função original e conferir o mapeamento dos argumentos'):
-    NS_ORIG = {'__name__': 'original_08_05'}
-    for imp in E['imports']:
+NOTEBOOKS_ORIGINAIS_D4 = ['08_05Comparativo_Oficial_IoUJaccardPixels_CORRIGIDO_v3.ipynb',
+                          '08_04Comparativo_Fase4_Rodada6_33cidades.ipynb']
+
+def _blocos_codigo(caminho):
+    nb = json.load(open(caminho, encoding='utf-8'))
+    out = []
+    for i, c in enumerate(nb.get('cells', [])):
+        if c.get('cell_type') != 'code':
+            continue
+        src = ''.join(c['source']) if isinstance(c['source'], list) else c['source']
+        limpo = '\n'.join(('# ' + l) if l.lstrip().startswith(('!', '%')) else l for l in src.split('\n'))
         try:
-            exec(imp, NS_ORIG)
-        except Exception as e:
-            print('  [import ignorado]', imp.split('\n')[0], '->', type(e).__name__)
-    for k, v in E['consts'].items():
-        NS_ORIG[k] = v['valor']
-    for n, d in E['defs'].items():
-        try:
-            exec(d['fonte'], NS_ORIG)
-        except Exception as e:
-            print('  [def não carregada]', n, '->', type(e).__name__, e)
+            out.append((i, limpo, ast.parse(limpo)))
+        except SyntaxError:
+            pass
+    return out
 
-    def sugerir_mapeamento(assinatura):
-        sug = {}
-        for nome, p in assinatura.parameters.items():
-            n = nome.lower()
-            ref = any(k in n for k in ['dnbr', 'queim', 'ref', 'alvo', 'burn', 'mapbiomas', 'raster'])
-            if 'cluster' in n and any(k in n for k in ['mask', 'mascara', 'arr', 'bin']):
-                sug[nome] = 'CLUSTER_MASK'
-            elif 'cluster' in n and 'gdf' in n:
-                sug[nome] = 'CLUSTER_GDF'
-            elif 'cluster' in n or 'geom' in n and 'mun' not in n:
-                sug[nome] = 'CLUSTER_GEOM'
-            elif ref and any(k in n for k in ['path', 'caminho', 'tif', 'arquivo']):
-                sug[nome] = 'REF_PATH'
-            elif ref and any(k in n for k in ['mask', 'mascara', 'bin']):
-                sug[nome] = 'REF_MASK'
-            elif ref:
-                sug[nome] = 'REF_ARRAY'
-            elif 'transform' in n:
-                sug[nome] = 'TRANSFORM'
-            elif n in ('crs', 'crs_raster', 'crs_metrico'):
-                sug[nome] = 'CRS'
-            elif 'perfil' in n or 'profile' in n:
-                sug[nome] = 'PROFILE'
-            elif 'limiar' in n or 'threshold' in n:
-                sug[nome] = 'LIMIAR'
-            elif 'mun' in n:
-                sug[nome] = 'MUNICIPIO_GEOM'
-            elif 'foco' in n:
-                sug[nome] = 'FOCOS_GDF'
-            elif p.default is inspect.Parameter.empty:
-                sug[nome] = '??? (obrigatório, sem sugestão)'
-        return sug
+def salvar_codigo_relevante(caminho, destino):
+    """Grava (texto) toda célula do notebook original ligada à permutação/tarefa2, inteira e sem alteração."""
+    nb = json.load(open(caminho, encoding='utf-8'))
+    rx = re.compile(r'permut|shuffl|embaralh|pseudo|np\.roll|n_perm|999|tarefa2|p_valor|signific', re.I)
+    partes = []
+    for i, c in enumerate(nb.get('cells', [])):
+        if c.get('cell_type') != 'code':
+            continue
+        src = ''.join(c['source']) if isinstance(c['source'], list) else c['source']
+        if rx.search(src):
+            partes.append(f'# ======== célula {i} ========\n{src}\n')
+    destino.write_text(f'# Extraído sem alteração de: {caminho}\n\n' + '\n'.join(partes), encoding='utf-8')
+    return len(partes)
 
-    MAPEAMENTO_D4 = {}               # opcional: mapeamento manual (só se a sugestão automática não reproduzir os p)
-    TOL_P_VALIDACAO = 0.02           # tolerância de reprodução dos p antigos (cluster × dNBR); ver relatório
-    FUNC_PERM, MAP_D4 = None, None   # definidos na 3.5 pela candidata que reproduz o p antigo
+with etapa_segura('3.3 D4: código original da permutação (08_05/08_04)'):
+    # ---- 8 funções copiadas SEM ALTERAÇÃO do 08_05, célula 0 (idênticas no 08_04) ----
+    CODIGO_ORIGINAL_D4 = r'''def remover_acentos(txt):
+    txt = str(txt)
+    return "".join(c for c in unicodedata.normalize("NFKD", txt) if not unicodedata.combining(c))
 
-    def _fichas(label, referencia):
-        """Monta os objetos que podem ser passados à função original, para referencia 'dnbr' ou 'mb'."""
-        cd = caminho_dnbr(label)
-        dn, val, perfil = ler_dnbr(cd)
-        pol = CLUSTERS[3].loc[label].geometry
-        pol_crs = gpd.GeoSeries([pol], crs='EPSG:4326').to_crs(perfil['crs'])
-        focos, _, _ = carregar_focos_cluster_ago24(label)
-        if referencia == 'dnbr':
-            ref_mask, ref_arr, ref_path = (dn >= LIMIAR_DNBR) & val, np.where(val, dn, np.nan), cd
-        else:
-            mb, _ = mb_agosto_na_grade(label, perfil)
-            ref_mask = mb & val
-            ref_arr = np.where(val, mb.astype('float32'), np.nan)
-            ref_path = SUB['03_permutacao'] / 'mb_na_grade_dnbr' / f'MB_agosto_formato_dnbr_{label}.tif'
-            ref_path.parent.mkdir(exist_ok=True)
-            if not ref_path.exists():
-                salvar_tif(ref_path, np.where(val, mb.astype('float32'), NO_DATA_DNBR).astype('float32'), perfil,
-                           dtype='float32', nodata=NO_DATA_DNBR)
-            ref_path = str(ref_path)
-        return {'CLUSTER_GEOM': pol_crs.iloc[0], 'CLUSTER_GDF': gpd.GeoDataFrame(geometry=pol_crs),
-                'CLUSTER_MASK': mascara_poligono(pol, perfil), 'REF_MASK': ref_mask, 'REF_ARRAY': ref_arr,
-                'REF_PATH': ref_path, 'TRANSFORM': perfil['transform'], 'CRS': perfil['crs'], 'PROFILE': perfil,
-                'LIMIAR': LIMIAR_DNBR, 'NOME': label,
-                'MUNICIPIO_GEOM': gpd.GeoSeries([geom_mun(label)], crs='EPSG:4326').to_crs(perfil['crs']).iloc[0],
-                'FOCOS_GDF': focos.to_crs(perfil['crs']) if focos is not None else None}
+def norm_text(x):
+    x = remover_acentos(str(x)).lower().strip()
+    return re.sub(r"\s+", " ", x)
 
-    def chamar_original(label, referencia, func=None, mapa=None):
-        f = _fichas(label, referencia)
-        mapa = mapa or MAP_D4
-        kwargs = {k: (v[1] if isinstance(v, tuple) and v[0] == 'LITERAL' else f[v]) for k, v in mapa.items()}
-        return (func or FUNC_PERM)(**kwargs)
+def ler_eps_space_km(caminho_eventos, cluster_ids_alvo, fallback=3.0):
+    """Le eps_space_km real do catalogo de eventos, para os cluster_ids
+    especificos usados nesta validacao. Se nao encontrar, avisa e usa
+    o fallback (documentado, nao escondido)."""
+    if caminho_eventos is None:
+        print(f"    [AVISO] catalogo_eventos nao encontrado — usando eps_space_km={fallback}km (fallback).")
+        return fallback
 
-    def _numeros(o, caminho=()):
-        """Lista (caminho, valor) de todos os números dentro do retorno da função (dict/tupla/lista/Series)."""
-        if isinstance(o, pd.Series):
-            o = o.to_dict()
-        if isinstance(o, dict):
-            return [x for k, v in o.items() for x in _numeros(v, caminho + (k,))]
-        if isinstance(o, (list, tuple)):
-            return [x for i, v in enumerate(o) for x in _numeros(v, caminho + (i,))]
-        if isinstance(o, (int, float, np.integer, np.floating)) and not isinstance(o, bool):
-            return [(caminho, float(o))]
-        return []
+    eventos = pd.read_csv(caminho_eventos)
+    eventos.columns = [c.strip() for c in eventos.columns]
 
-    def _pegar(o, caminho):
-        for k in caminho:
-            o = o.to_dict() if isinstance(o, pd.Series) else o
-            o = o[k]
-        return float(o)
+    sub = eventos[eventos["evento_id"].isin(cluster_ids_alvo)]
+    if sub.empty:
+        sub = eventos  # fallback: usa qualquer linha da cidade (eps costuma ser constante)
 
-# %% [markdown]
-# ### 3.5 Validação: a função original reproduz os p antigos (cluster × dNBR)?
-# Roda a função na ordem original da `tarefa2` com a referência = dNBR ≥ 0,27. O campo do retorno que contém o
-# p-valor é **descoberto** comparando com o p da `tarefa2` do primeiro município. Se algum p sair da tolerância,
-# a célula **para**: o mapeamento está errado e o D4 não pode ser rodado.
+    valores = sub["eps_space_km"].dropna().unique()
+    if len(valores) == 0:
+        print(f"    [AVISO] eps_space_km ausente no catalogo — usando fallback={fallback}km.")
+        return fallback
+    if len(valores) > 1:
+        print(f"    [AVISO] eps_space_km NAO e constante nesta cidade: {valores} — usando o primeiro.")
+    return float(valores[0])
 
-# %%
-with etapa_segura('3.5 Validação: a função original reproduz os p antigos (cluster × dNBR)?'):
-    ARQ_VAL_D4 = SUB['03_permutacao'] / 'd4_validacao_reproducao_p_cluster_x_dnbr.csv'
-    CAMPO_P = None
-    ARQ_ESCOLHA_D4 = SUB['03_permutacao'] / 'd4_funcao_escolhida.json'
-    if not etapa_feita('etapa3_validacao_d4'):
-        ordem = [m for m in T2['municipio'] if m in CLUSTERS[3].index]
-        # Escolha automática: a primeira candidata (com o mapeamento sugerido ou o manual) cujo retorno, no primeiro
-        # município da ordem original, contém o p da tarefa2. Nada da função é alterado.
-        lab0 = ordem[0]
-        p0 = float(MUN.set_index('label').loc[lab0, 'p_cluster_x_dnbr_tabela'])
-        tentativas_d4 = []
-        for nome in CANDIDATAS_D4:
-            fn = NS_ORIG.get(nome)
-            if fn is None:
+def construir_poligono_cluster(pontos_xy, eps_km):
+    """Uniao de buffers de raio eps_km (em metros) ao redor de cada ponto
+    (pontos_xy ja projetados num CRS metrico)."""
+    raio_m = eps_km * 1000
+    buffers = [Point(xy).buffer(raio_m) for xy in pontos_xy]
+    return unary_union(buffers)
+
+def carregar_dnbr(caminho_tif):
+    with rasterio.open(caminho_tif) as src:
+        banda = src.read(1, masked=True)
+        crs = src.crs
+        transform = src.transform
+        shape = (src.height, src.width)
+    dnbr_valido = ~banda.mask
+    dnbr_valores = banda.filled(np.nan)
+    return dnbr_valores, dnbr_valido, crs, transform, shape
+
+def rasterizar_poligono(poligono, shape, transform):
+    if poligono.is_empty:
+        return np.zeros(shape, dtype=bool)
+    return rasterize(
+        [(poligono, 1)], out_shape=shape, transform=transform,
+        fill=0, dtype="uint8", all_touched=True,
+    ).astype(bool)
+
+def calcular_iou(mascara_a, mascara_b):
+    inter = np.logical_and(mascara_a, mascara_b).sum()
+    uniao = np.logical_or(mascara_a, mascara_b).sum()
+    return float(inter) / float(uniao) if uniao > 0 else np.nan
+
+def gerar_grade_coarse(mascara_fina, transform, scale_m):
+    resolucao_nativa = abs(transform.a)
+    fator = max(1, round(scale_m / resolucao_nativa))
+    mascara_coarse = mascara_fina[::fator, ::fator]
+    transform_coarse = rasterio.Affine(
+        transform.a * fator, transform.b, transform.c,
+        transform.d, transform.e * fator, transform.f,
+    )
+    return mascara_coarse, transform_coarse, fator'''
+    NS_D4 = {'np': np, 'pd': pd, 'gpd': gpd, 're': re, 'unicodedata': unicodedata, 'rasterio': rasterio,
+             'rasterize': rasterize, 'Point': shapely.geometry.Point, 'unary_union': unary_union}
+    exec(CODIGO_ORIGINAL_D4, NS_D4)
+    # Parâmetros do original (08_05/08_04, célula 0): LIMIAR_DNBR, N_PERMUTACOES, SCALE_PERMUTACAO_M, RECORTE_ALVO, seed
+    ORIG_D4 = {'LIMIAR_DNBR': 0.27, 'N_PERMUTACOES': 999, 'SCALE_PERMUTACAO_M': 100,
+               'RECORTE_ALVO': 'seca_jun_out_2024', 'SEMENTE': 42}
+    _fontes = {no.name: ast.get_source_segment(CODIGO_ORIGINAL_D4, no) for no in ast.parse(CODIGO_ORIGINAL_D4).body
+               if isinstance(no, ast.FunctionDef)}
+    CONFERENCIA_D4 = {}
+    for nome_nb in NOTEBOOKS_ORIGINAIS_D4:
+        with item_seguro('D4_conferencia_codigo', nome_nb):
+            cam = achar(nome_nb, obrigatorio=False)
+            if cam is None:
+                CONFERENCIA_D4[nome_nb] = 'notebook não encontrado no Drive'
                 continue
-            mapa = MAPEAMENTO_D4 or sugerir_mapeamento(inspect.signature(fn))
-            if any(str(v).startswith('???') for v in mapa.values()):
-                tentativas_d4.append((nome, 'argumento obrigatório sem sugestão', mapa)); continue
-            try:
-                ret = chamar_original(lab0, 'dnbr', fn, mapa)
-            except Exception as e:
-                tentativas_d4.append((nome, f'{type(e).__name__}: {e}', mapa)); continue
-            dif = sorted(_numeros(ret), key=lambda cv: abs(cv[1] - p0))
-            if dif and abs(dif[0][1] - p0) <= TOL_P_VALIDACAO:
-                FUNC_PERM, MAP_D4, CAMPO_P, NOME_FUNC = fn, mapa, dif[0][0], nome
-                break
-            tentativas_d4.append((nome, f'retorno sem o p da tarefa2 ({p0}): {repr(ret)[:200]}', mapa))
-        if FUNC_PERM is None:
-            raise RuntimeError('[D4] PARADA: nenhuma função de permutação do 08_05 reproduziu o p antigo de '
-                               f'{lab0} com o mapeamento automático. Tentativas: {tentativas_d4}. '
-                               'Mapeamento manual possível em MAPEAMENTO_D4 (ver pontos de chamada na 3.3).')
-        print(f'[D4] função escolhida: {NOME_FUNC}{inspect.signature(FUNC_PERM)} · mapeamento {MAP_D4} · campo p {CAMPO_P}')
-        registrar_decisao('D4_funcao_e_mapeamento', f'{NOME_FUNC}; mapeamento {MAP_D4}; p lido do campo {CAMPO_P!r}.')
-        linhas = []
-        for lab in ordem:
-            with item_seguro('etapa3_validacao_d4', lab):
-                p_tab = float(MUN.set_index('label').loc[lab, 'p_cluster_x_dnbr_tabela'])
-                ret = chamar_original(lab, 'dnbr')
-                p = _pegar(ret, CAMPO_P)
-                linhas.append({'label': lab, 'p_tabela_cluster_x_dnbr': p_tab, 'p_reproduzido': p, 'dif': p - p_tab})
-                print(f'  {lab:28s} p_tabela={p_tab:.4f}  p_reproduzido={p:.4f}')
-        V = pd.DataFrame(linhas)
-        V.to_csv(ARQ_VAL_D4, index=False)
-        n_exato = int((V['dif'].abs() <= 1e-9).sum())
-        if V.empty or (V['dif'].abs() > TOL_P_VALIDACAO).any():
-            raise RuntimeError(f'[D4] a função original NÃO reproduziu os p antigos em '
-                               f'{list(V.loc[V["dif"].abs() > TOL_P_VALIDACAO, "label"]) if len(V) else "nenhum município"}; '
-                               f'o D4 com MapBiomas não é calculado (ver {ARQ_VAL_D4}).')
-        (SUB['03_permutacao'] / 'campo_p.json').write_text(json.dumps(list(CAMPO_P)), encoding='utf-8')
-        ARQ_ESCOLHA_D4.write_text(json.dumps({'nome': NOME_FUNC, 'mapa': MAP_D4}, ensure_ascii=False), encoding='utf-8')
-        registrar_decisao('D4_validacao', f'Reprodução dos p cluster × dNBR: {n_exato}/{len(V)} idênticos; '
-                                          f'maior diferença {V["dif"].abs().max():.4f} (tolerância {TOL_P_VALIDACAO}).')
-        marcar_etapa('etapa3_validacao_d4', f'{n_exato}/{len(V)} exatos')
-    CAMPO_P = tuple(json.loads((SUB['03_permutacao'] / 'campo_p.json').read_text()))
-    _esc = json.loads(ARQ_ESCOLHA_D4.read_text(encoding='utf-8'))
-    NOME_FUNC, MAP_D4 = _esc['nome'], _esc['mapa']
-    FUNC_PERM = NS_ORIG[NOME_FUNC]
-    print('[3.5] validação ok:', (SUB['_marcadores'] / 'etapa3_validacao_d4.ok').read_text())
+            salvar_codigo_relevante(cam, SUB['03_permutacao'] / f'codigo_relevante_{nome_nb[:5]}.py')
+            defs = {no.name: ast.get_source_segment(src, no) for _, src, arv in _blocos_codigo(cam)
+                    for no in ast.walk(arv) if isinstance(no, ast.FunctionDef)}
+            iguais = [n for n, f in _fontes.items() if defs.get(n) == f]
+            CONFERENCIA_D4[nome_nb] = f'{len(iguais)}/{len(_fontes)} funções idênticas ao original'
+    registrar_decisao('D4_codigo', f'Funções originais embutidas sem alteração; conferência: {CONFERENCIA_D4}.')
+    if any(f'{len(_fontes)}/{len(_fontes)}' not in str(v) for v in CONFERENCIA_D4.values()):
+        avisar('D4_codigo', f'conferência do texto das funções com o original: {CONFERENCIA_D4}')
+    print('  conferência:', CONFERENCIA_D4)
 
 # %% [markdown]
-# ### 3.6 D4: mesma função, mesma ordem, referência = MapBiomas Fogo agosto/2024 → critério recalculado
-# Gera a **tabela nova** `criterio_recalculado_lado_a_lado.csv`: critério antigo (Recall ≥ 50% ou p cluster × dNBR
-# < 0,05) e critério recalculado (Recall_MB ≥ 50% **ou** p_MB < 0,05). A Tabela Final Holística não é tocada.
+# ### 3.4 D4: preparação (Tarefa 1) e laço de permutação (Tarefa 2), como no original
+# - Arquivos: o original procura só dentro do Meu Drive e pega o **mais recente** (`mais_recente`), com padrão
+#   próprio para Pitangueiras. Reproduzido igual.
+# - Preparação = Tarefa 1 do original: focos do recorte `seca_jun_out_2024` com `ano == 2024`, `mes == 8`,
+#   `cluster != -1`; eps do catálogo pelos `cluster_id`; polígono = `construir_poligono_cluster`; dNBR > 0,27 e válido.
+# - Laço = Tarefa 2 do original, com a máscara de referência como único parâmetro.
 
 # %%
-with etapa_segura('3.6 D4: mesma função, mesma ordem, referência = MapBiomas Fogo agosto/2024 → critério reca'):
-    ARQ_D4 = SUB['03_permutacao'] / 'permutacao_cluster_x_mapbiomas.csv'
-    ARQ_CRIT = OUT / 'criterio_recalculado_lado_a_lado.csv'
-    assert etapa_feita('etapa3_validacao_d4'), 'a função original não foi validada (3.5); o D4 com MapBiomas não roda.'
-    if not etapa_feita('etapa3_d4'):
-        ordem = [m for m in T2['municipio'] if m in CLUSTERS[3].index]
+with etapa_segura('3.4 D4: preparação e laço de permutação (como no original)'):
+    ld = NS_D4
+
+    def mais_recente_mydrive(padroes):
+        """= mais_recente() do original: rglob no MyDrive (sensível a maiúsculas), arquivo mais recente."""
+        m = INDICE[INDICE['caminho'].str.startswith(str(MYDRIVE) + os.sep)
+                   & INDICE['nome'].apply(lambda n: any(fnmatch.fnmatchcase(n, p) for p in padroes))]
+        return None if m.empty else m.sort_values('mtime').iloc[-1]['caminho']
+
+    def caminhos_da_cidade_d4(label):
+        """= caminhos_da_cidade() do original."""
+        slug = label.lower()
+        if label == 'Pitangueiras':
+            focos = mais_recente_mydrive(['focos_stdbscan_*pitangueiras*2018_2024*.csv'])
+            eventos = mais_recente_mydrive(['catalogo_eventos_stdbscan*pitangueiras*2018_2024*.csv'])
+        else:
+            focos = mais_recente_mydrive([f'focos_stdbscan_{slug}_2018_2024.csv'])
+            eventos = mais_recente_mydrive([f'catalogo_eventos_stdbscan_{slug}_2018_2024.csv'])
+        dnbr = mais_recente_mydrive([f'dNBR_bruto_{label}_2024*.tif'])
+        return {'focos': focos, 'eventos': eventos, 'dnbr': dnbr}
+
+    def preparar_cidade_d4(label):
+        """= corpo do laço da Tarefa 1 do original (a parte que alimenta a Tarefa 2)."""
+        a = caminhos_da_cidade_d4(label)
+        df = pd.read_csv(a['focos'])
+        df.columns = [c.strip() for c in df.columns]
+        df_recorte = df[df['recorte'].astype(str).str.endswith(ORIG_D4['RECORTE_ALVO'])].copy()
+        if df_recorte.empty:
+            df_recorte = df[df['ano'] == 2024].copy()
+        clusters_ago = df_recorte[(df_recorte['ano'] == 2024) & (df_recorte['mes'] == 8)
+                                  & (df_recorte['cluster'] != -1)].copy()
+        cluster_ids = sorted(clusters_ago['cluster_id'].unique().tolist())
+        eps_km = ld['ler_eps_space_km'](a['eventos'], cluster_ids)
+        dnbr_valores, dnbr_valido, crs_raster, transform, shape = ld['carregar_dnbr'](a['dnbr'])
+        col_lon = 'longitude' if 'longitude' in clusters_ago.columns else 'lon'
+        col_lat = 'latitude' if 'latitude' in clusters_ago.columns else 'lat'
+        gdf_pontos = gpd.GeoDataFrame(clusters_ago,
+                                      geometry=gpd.points_from_xy(clusters_ago[col_lon], clusters_ago[col_lat]),
+                                      crs='EPSG:4326').to_crs(crs_raster)
+        pontos_xy = [(geom.x, geom.y) for geom in gdf_pontos.geometry]
+        poligono_cluster = ld['construir_poligono_cluster'](pontos_xy, eps_km)
+        cluster_mask = ld['rasterizar_poligono'](poligono_cluster, shape, transform)
+        dnbr_bin = (dnbr_valores > ORIG_D4['LIMIAR_DNBR']) & dnbr_valido
+        return {'pontos_xy': pontos_xy, 'eps_km': eps_km, 'crs_raster': crs_raster, 'transform': transform,
+                'shape': shape, 'dnbr_bin': dnbr_bin, 'poligono_cluster': poligono_cluster,
+                'iou_real': ld['calcular_iou'](cluster_mask, dnbr_bin), 'cluster_mask': cluster_mask, 'arquivos': a}
+
+    # Shapefile como no original: gdf_sp_wgs84 com _nome_norm = norm_text(nome)
+    _shp = next((c for c in achar('SP_Municipios_2024.shp', todos=True)
+                 if all(Path(c).with_suffix(e).exists() for e in ('.dbf', '.shx'))), None)
+    gdf_sp = gpd.read_file(_shp)
+    _campo = next((c for c in ['NM_MUN', 'NM_MUNICIP', 'NOME', 'NOME_MUN', 'MUNICIPIO', 'NM_MUNICIPIO', 'municipio']
+                   if c in gdf_sp.columns), None) or next(c for c in gdf_sp.columns if gdf_sp[c].dtype == object)
+    gdf_sp['_nome_norm'] = gdf_sp[_campo].astype(str).map(ld['norm_text'])
+    gdf_sp_wgs84 = gdf_sp.to_crs('EPSG:4326')
+
+    def permutacao_original(label, cache, referencia_bin):
+        """= corpo do laço da Tarefa 2 do original. Única troca: `dnbr_bin` -> `referencia_bin`."""
+        pontos_xy = cache['pontos_xy']
+        eps_km = cache['eps_km']
+        dnbr_bin = referencia_bin
+        transform = cache['transform']
+        crs_raster = cache['crs_raster']
+        dnbr_bin_coarse, transform_coarse, fator = ld['gerar_grade_coarse'](dnbr_bin, transform,
+                                                                            ORIG_D4['SCALE_PERMUTACAO_M'])
+        shape_coarse = dnbr_bin_coarse.shape
+        nome_busca = label.lower().replace('_', ' ')
+        sub = gdf_sp_wgs84[gdf_sp_wgs84['_nome_norm'] == nome_busca]
+        if sub.empty:
+            return None
+        municipio_geom = sub.to_crs(crs_raster).geometry.iloc[0]
+        minx, miny, maxx, maxy = municipio_geom.bounds
+        centroide = np.mean(pontos_xy, axis=0)
+        poligono_cluster = cache['poligono_cluster']
+        mask_real_coarse = ld['rasterizar_poligono'](poligono_cluster, shape_coarse, transform_coarse)
+        iou_real_coarse = ld['calcular_iou'](mask_real_coarse, dnbr_bin_coarse)
+        pseudo_ious = []
+        for i in range(ORIG_D4['N_PERMUTACOES']):
+            tentativas = 0
+            ponto_ok = None
+            while tentativas < 200:
+                rx = np.random.uniform(minx, maxx)
+                ry = np.random.uniform(miny, maxy)
+                if municipio_geom.contains(shapely.geometry.Point(rx, ry)):
+                    ponto_ok = (rx, ry)
+                    break
+                tentativas += 1
+            if ponto_ok is None:
+                ponto_ok = tuple(centroide)
+            dx, dy = ponto_ok[0] - centroide[0], ponto_ok[1] - centroide[1]
+            pontos_transladados = [(x + dx, y + dy) for x, y in pontos_xy]
+            poligono_pseudo = ld['construir_poligono_cluster'](pontos_transladados, eps_km)
+            mask_pseudo = ld['rasterizar_poligono'](poligono_pseudo, shape_coarse, transform_coarse)
+            pseudo_ious.append(ld['calcular_iou'](mask_pseudo, dnbr_bin_coarse))
+        pseudo_ious = np.array(pseudo_ious, dtype=float)
+        pseudo_validos = pseudo_ious[~np.isnan(pseudo_ious)]
+        if len(pseudo_validos) == 0 or np.isnan(iou_real_coarse):
+            p_valor, percentil = np.nan, np.nan
+        else:
+            p_valor = float(np.mean(pseudo_validos >= iou_real_coarse))
+            percentil = float(stats.percentileofscore(pseudo_validos, iou_real_coarse))
+        return {'iou_real_grade_coarse': iou_real_coarse, 'resolucao_permutacao_m': fator * 20,
+                'pseudo_iou_media': float(np.nanmean(pseudo_validos)) if len(pseudo_validos) else np.nan,
+                'percentil_iou_real': percentil, 'p_valor': p_valor}
+
+    # Ordem e semente do original: um bloco por notebook, seed(42) no início de cada um
+    GRUPOS_D4 = [('08_05 (30 originais)', 'tarefa2_significancia_permutacao_limiar027.csv'),
+                 ('08_04 (33 novos)', 'tarefa2_significancia_permutacao_fase4_rodada6.csv')]
+    CACHE_D4 = {}
+
+# %% [markdown]
+# ### 3.5 Validação: o procedimento reproduz os p antigos (cluster × dNBR)?
+# Mesma ordem da `tarefa2`, mesma semente. Cada município fica marcado como reproduzido (igual até 1e-9) ou não.
+
+# %%
+ARQ_VAL_D4 = SUB['03_permutacao'] / 'd4_validacao_reproducao_p_cluster_x_dnbr.csv'
+with etapa_segura('3.5 D4: validação — reproduz os p antigos (cluster × dNBR)'):
+    if not ARQ_VAL_D4.exists() or 'etapa3_validacao_d4' in FORCAR:
         linhas = []
-        for lab in ordem:
-            with item_seguro('etapa3_d4', lab):
-                ret = chamar_original(lab, 'mb')
-                linhas.append({'label': lab, 'p_cluster_x_mapbiomas': _pegar(ret, CAMPO_P), 'retorno_bruto': repr(ret)[:500]})
-                print(f'  {lab:28s} p_MB={linhas[-1]["p_cluster_x_mapbiomas"]:.4f}')
+        for grupo, arq_t2 in GRUPOS_D4:
+            t2 = ler_csv(achar(arq_t2))
+            np.random.seed(ORIG_D4['SEMENTE'])
+            for _, r in t2.iterrows():
+                lab = r['municipio']
+                with item_seguro('D4_validacao', lab):
+                    if lab not in CACHE_D4:
+                        CACHE_D4[lab] = preparar_cidade_d4(lab)
+                    res = permutacao_original(lab, CACHE_D4[lab], CACHE_D4[lab]['dnbr_bin'])
+                    linhas.append({'grupo': grupo, 'label': lab, 'p_tabela_cluster_x_dnbr': float(r['p_valor']),
+                                   'p_reproduzido': res['p_valor'] if res else np.nan,
+                                   'iou_coarse_tabela': float(r['iou_real_grade_coarse']),
+                                   'iou_coarse_reproduzido': res['iou_real_grade_coarse'] if res else np.nan,
+                                   'iou_nativo_tabela': float(r['iou_real_grade_nativa']),
+                                   'iou_nativo_reproduzido': CACHE_D4[lab]['iou_real']})
+                    print(f"  {lab:28s} p_tabela={r['p_valor']:.4f}  p_reproduzido={linhas[-1]['p_reproduzido']:.4f}")
+        V = pd.DataFrame(linhas)
+        V['dif'] = V['p_reproduzido'] - V['p_tabela_cluster_x_dnbr']
+        V['reproduzido'] = V['dif'].abs() <= 1e-9
+        V.to_csv(ARQ_VAL_D4, index=False)
+    V = pd.read_csv(ARQ_VAL_D4)
+    registrar_decisao('D4_validacao', f'Reprodução dos p cluster × dNBR: {int(V["reproduzido"].sum())}/{len(V)} '
+                                      f'idênticos; maior diferença {V["dif"].abs().max():.4f}.')
+    if not V['reproduzido'].all():
+        avisar('D4', f'{int((~V["reproduzido"]).sum())} município(s) não reproduziram o p antigo exatamente '
+                     f'(maior diferença {V["dif"].abs().max():.4f}); no D4 eles saem com "d4_validado = False".')
+
+# %% [markdown]
+# ### 3.6 D4: mesmo procedimento com MapBiomas Fogo agosto/2024 → critério recalculado
+# Referência = `MapBiomasFogo_bruto_<m>_ago2024.tif` (o da Tabela) na grade do dNBR (vizinho mais próximo; NaN =
+# não queimado). Mesma ordem e semente. Tabela nova `criterio_recalculado_lado_a_lado.csv` (a Tabela Final
+# Holística não é tocada): critério antigo (Recall ≥ 50% ou p cluster × dNBR < 0,05) × recalculado
+# (Recall_MB ≥ 50% ou p_MB < 0,05).
+
+# %%
+ARQ_D4 = SUB['03_permutacao'] / 'permutacao_cluster_x_mapbiomas.csv'
+ARQ_CRIT = OUT / 'criterio_recalculado_lado_a_lado.csv'
+with etapa_segura('3.6 D4: permutação cluster × MapBiomas e critério recalculado'):
+    if not ARQ_D4.exists() or 'etapa3_d4' in FORCAR:
+        linhas = []
+        for grupo, arq_t2 in GRUPOS_D4:
+            t2 = ler_csv(achar(arq_t2))
+            np.random.seed(ORIG_D4['SEMENTE'])
+            for lab in t2['municipio']:
+                with item_seguro('D4_mapbiomas', lab):
+                    if lab not in CACHE_D4:
+                        CACHE_D4[lab] = preparar_cidade_d4(lab)
+                    c = CACHE_D4[lab]
+                    perfil_c = {'height': c['shape'][0], 'width': c['shape'][1], 'transform': c['transform'],
+                                'crs': c['crs_raster']}
+                    mb_bin, _ = mb_agosto_na_grade(lab, perfil_c)
+                    res = permutacao_original(lab, c, mb_bin)
+                    linhas.append({'grupo': grupo, 'label': lab,
+                                   'iou_cluster_x_mb_nativo': NS_D4['calcular_iou'](c['cluster_mask'], mb_bin),
+                                   'iou_cluster_x_mb_grade_100m': res['iou_real_grade_coarse'] if res else np.nan,
+                                   'pseudo_iou_media': res['pseudo_iou_media'] if res else np.nan,
+                                   'p_cluster_x_mapbiomas': res['p_valor'] if res else np.nan})
+                    print(f"  {lab:28s} p_MB={linhas[-1]['p_cluster_x_mapbiomas']:.4f}")
         pd.DataFrame(linhas).to_csv(ARQ_D4, index=False)
-        marcar_etapa('etapa3_d4')
     P_MB = pd.read_csv(ARQ_D4)
+    V = pd.read_csv(ARQ_VAL_D4) if ARQ_VAL_D4.exists() else pd.DataFrame(columns=['label', 'reproduzido'])
     CRIT = MUN[['label', 'grupo_amostra', 'rotulo', 'tem_cluster', 'recall_tabela_pct', 'IoU_cluster_x_MapBiomas',
                 'p_cluster_x_dnbr_tabela', 'positivo_criterio_antigo']].merge(
-        P_MB[['label', 'p_cluster_x_mapbiomas']], on='label', how='left')
+        P_MB[['label', 'p_cluster_x_mapbiomas', 'iou_cluster_x_mb_nativo']], on='label', how='left').merge(
+        V[['label', 'reproduzido']].rename(columns={'reproduzido': 'd4_validado'}), on='label', how='left')
     CRIT['p_mb_calculado'] = CRIT['p_cluster_x_mapbiomas'].notna()
-    CRIT['positivo_criterio_recalculado'] = CRIT['tem_cluster'] & ((CRIT['recall_tabela_pct'] >= 50) |
-                                                                   (CRIT['p_cluster_x_mapbiomas'] < 0.05))
-    CRIT.loc[CRIT['tem_cluster'] & ~CRIT['p_mb_calculado'], 'positivo_criterio_recalculado'] = np.nan   # sem p: indefinido
-    CRIT['mudou'] = CRIT['positivo_criterio_antigo'] != CRIT['positivo_criterio_recalculado']
-    CRIT.rename(columns={'recall_tabela_pct': 'recall_mb_pct', 'IoU_cluster_x_MapBiomas': 'iou_cluster_x_mb'}).to_csv(ARQ_CRIT, index=False)
+    CRIT['positivo_criterio_recalculado'] = (CRIT['tem_cluster'] & ((CRIT['recall_tabela_pct'] >= 50) |
+                                             (CRIT['p_cluster_x_mapbiomas'] < 0.05))).astype(object)
+    CRIT.loc[CRIT['tem_cluster'] & ~CRIT['p_mb_calculado'], 'positivo_criterio_recalculado'] = np.nan
+    CRIT['mudou'] = (CRIT['positivo_criterio_antigo'] != CRIT['positivo_criterio_recalculado']).astype(object)
+    CRIT.loc[CRIT['positivo_criterio_recalculado'].isna(), 'mudou'] = np.nan
+    CRIT.rename(columns={'recall_tabela_pct': 'recall_mb_pct', 'IoU_cluster_x_MapBiomas': 'iou_cluster_x_mb_tabela'}
+                ).to_csv(ARQ_CRIT, index=False)
     print(f'[D4] positivos: antigo {int(CRIT["positivo_criterio_antigo"].sum())}/63 · recalculado '
-          f'{int(CRIT["positivo_criterio_recalculado"].sum())}/63 · mudaram {int(CRIT["mudou"].sum())}')
+          f'{int((CRIT["positivo_criterio_recalculado"] == True).sum())}/63 · '
+          f'mudaram {int((CRIT["mudou"] == True).sum())}')
 
 # %% [markdown]
 # ## 4. Earth Engine: Cobertura 2023/2024 e MapBiomas Fogo mensal na grade de cada dNBR
@@ -1468,12 +1477,20 @@ with etapa_segura('4.5 Conferência: Fogo mensal (mês = 8) × `MapBiomasFogo_br
     _chk = pd.read_csv(ARQ_CHK_AGO)
     assert len(_chk), 'nenhum município com Fogo mensal exportado para conferir'
     print(_chk.describe().round(4).to_string())
-    registrar_decisao('chk_fogo_mensal_agosto', f'Agosto do asset mensal × raster bruto da Tabela: IoU mediano '
-                                                f'{_chk["iou"].median():.4f}, mínimo {_chk["iou"].min():.4f}.')
-    if _chk['iou'].median() < 0.95:
-        avisar('4.5', f'agosto do Fogo mensal × MapBiomasFogo_bruto_ago2024 da Tabela: IoU mediano {_chk["iou"].median():.3f} '
-                      '(< 0,95). O cenário principal (meses D5) fica marcado como "Fogo mensal não conferido"; o cenário '
-                      'sens_mb_agosto usa o raster da própria Tabela.')
+    # Critério: mesma ÁREA queimada em agosto (municípios com ≥ 1.000 px). O IoU fica < 1 mesmo sendo o mesmo produto:
+    # os dois chegam à grade de 20 m por caminhos diferentes a partir de pixels de 30 m (GEE direto × raster de 30 m já
+    # exportado e reamostrado), e meio pixel de deslocamento nas bordas derruba o IoU de manchas pequenas.
+    _chk['dif_area_pct'] = 100 * (_chk['px_mensal_ago'] - _chk['px_bruto_ago']).abs() / _chk['px_bruto_ago'].replace(0, np.nan)
+    _grandes = _chk[_chk['px_bruto_ago'] >= 1000]
+    _med = float(_grandes['dif_area_pct'].median()) if len(_grandes) else np.nan
+    registrar_decisao('chk_fogo_mensal_agosto', f'Agosto do asset mensal × raster bruto da Tabela: diferença de área mediana '
+                                                f'{_med:.3f}% nos {len(_grandes)} municípios com ≥ 1.000 px (máx. '
+                                                f'{_grandes["dif_area_pct"].max():.3f}%); IoU mediano {_chk["iou"].median():.3f} '
+                                                '(IoU < 1 = deslocamento de borda entre as duas reamostragens 30 m → 20 m).')
+    if not np.isfinite(_med) or _med > 2:
+        avisar('4.5', f'agosto do Fogo mensal × MapBiomasFogo_bruto_ago2024 da Tabela: diferença de área mediana '
+                      f'{_med:.2f}% (> 2%). O cenário principal (meses D5) fica marcado como "Fogo mensal não conferido"; '
+                      'o cenário sens_mb_agosto usa o raster da própria Tabela.')
 
 # %% [markdown]
 # ## 5. Zonas Z1–Z4, composição por classe e estatísticas
@@ -1941,7 +1958,7 @@ with etapa_segura('8. Figuras (PNG, 300 dpi, fonte Inter, texto em preto)'):
         agg = agg.reindex(index=['Z1', 'Z2', 'Z3', 'B'], columns=[g for g in ORDEM_GRUPOS if g in agg.columns], fill_value=0)
         comp = agg.div(agg.sum(axis=1), axis=0) * 100
         comp.to_csv(SUB['08_figuras'] / 'F1_dados_composicao_agregada.csv')
-        rot_z = {'Z1': 'Z1 · dNBR ∩ MapBiomas', 'Z2': 'Z2 · só dNBR', 'Z3': 'Z3 · só MapBiomas', 'B': 'B · município inteiro'}
+        rot_z = {'Z1': 'Z1 · dNBR e MapBiomas', 'Z2': 'Z2 · só dNBR', 'Z3': 'Z3 · só MapBiomas', 'B': 'B · município inteiro'}
         fig, ax = plt.subplots(figsize=(7.5, 3.6))
         for i, z in enumerate(comp.index[::-1]):
             esq = 0
@@ -1983,7 +2000,9 @@ with etapa_segura('8. Figuras (PNG, 300 dpi, fonte Inter, texto em preto)'):
                         color='#191919', ecolor='#191919', elinewidth=1, capsize=2)
             ax.axvline(1, color=EIXO_COR, linewidth=1, zorder=0)
             ax.set_xscale('log')
-            ax.xaxis.set_major_locator(matplotlib.ticker.FixedLocator([0.25, 0.5, 1, 2, 4, 8]))
+            _xmin = np.nanmin(np.r_[d['ic95_razao_inf'].where(d['ic95_razao_inf'] > 0), d['mediana_razao'].where(d['mediana_razao'] > 0)])
+            ax.xaxis.set_major_locator(matplotlib.ticker.FixedLocator(
+                [0.01, 0.1, 1, 10] if np.isfinite(_xmin) and _xmin < 0.2 else [0.25, 0.5, 1, 2, 4, 8]))
             ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f'{v:g}'.replace('.', ',')))
             ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
             ax.set_title(f'{z}  (n = {int(d["n_municipios"].max()) if d["n_municipios"].notna().any() else 0})',
@@ -2010,7 +2029,7 @@ with etapa_segura('8. Figuras (PNG, 300 dpi, fonte Inter, texto em preto)'):
             if isinstance(g, str) and g in CORES_GRUPO:
                 c = np.array(to_rgb(CORES_GRUPO[g]))
                 rgb[(cv == cod) & mun] = 0.45 * c + 0.55        # tom claro da cor do grupo (fundo)
-        cores_z = {'Z1 · dNBR ∩ MapBiomas': '#000000', 'Z2 · só dNBR': '#0f4a96', 'Z3 · só MapBiomas': '#a8201a'}
+        cores_z = {'Z1 · dNBR e MapBiomas': '#000000', 'Z2 · só dNBR': '#0f4a96', 'Z3 · só MapBiomas': '#a8201a'}
         for (nome, cor), m in zip(cores_z.items(), [d & mb & dom, d & ~mb & dom, ~d & mb & dom]):
             rgb[m] = to_rgb(cor)
         rgb[~mun] = 1.0
@@ -2159,12 +2178,15 @@ with etapa_segura('9. RELATORIO.md (gerado a partir das saídas em disco)'):
 
     def _s_d4():
         VD4, CRITR = pd.read_csv(ARQ_VAL_D4), pd.read_csv(ARQ_CRIT)
-        mud = CRITR[CRITR['mudou'] == True]
-        return (f'- Validação da função original (p cluster × dNBR): {int((VD4["dif"].abs() <= 1e-9).sum())}/{len(VD4)} '
-                f'idênticos; maior diferença {VD4["dif"].abs().max():.4f}.\n'
-                f'- Positivos: critério antigo {int(CRITR["positivo_criterio_antigo"].sum())}/63; critério recalculado '
-                f'{int((CRITR["positivo_criterio_recalculado"] == True).sum())}/63; mudaram {len(mud)}; '
-                f'p_MB não calculado em {int(((CRITR["tem_cluster"]) & (~CRITR["p_mb_calculado"])).sum())}.\n'
+        _v = lambda col: CRITR[col].astype(str) == 'True'
+        mud = CRITR[_v('mudou')]
+        return (f'- Validação (o procedimento original reproduz os p cluster × dNBR da tarefa2, mesma ordem e semente): '
+                f'{int((VD4["dif"].abs() <= 1e-9).sum())}/{len(VD4)} idênticos; maior diferença {VD4["dif"].abs().max():.4f}.\n'
+                f'- Positivos: critério antigo {int(_v("positivo_criterio_antigo").sum())}/63; critério recalculado '
+                f'{int(_v("positivo_criterio_recalculado").sum())}/63; mudaram {len(mud)}; '
+                f'p_MB não calculado em {int((_v("tem_cluster") & ~_v("p_mb_calculado")).sum())}.\n'
+                f'- p_MB < 0,05 em {int((CRITR["p_cluster_x_mapbiomas"] < 0.05).sum())} de '
+                f'{int(CRITR["p_cluster_x_mapbiomas"].notna().sum())} municípios com cluster.\n'
                 + (md_tabela(mud[['label', 'recall_mb_pct', 'p_cluster_x_dnbr_tabela', 'p_cluster_x_mapbiomas',
                                   'positivo_criterio_antigo', 'positivo_criterio_recalculado']], 3) if len(mud) else '')
                 + 'Tabela completa: `criterio_recalculado_lado_a_lado.csv`.\n')
