@@ -1,0 +1,1821 @@
+# %% [markdown]
+# # Estratificação da concordância dNBR × MapBiomas Fogo pelas classes do MapBiomas Cobertura (Col. 10.1)
+#
+# **Pesquisa PIBIC/CNPq (UNESP Tupã)** — ST-DBSCAN de focos de calor INPE + severidade dNBR (Sentinel-2)
+# comparados ao MapBiomas Fogo em 63 municípios de SP, agosto/2024. Análise nova, para o Prêmio
+# MapBiomas (9ª ed.), enquadramento de **complementaridade** entre métodos.
+#
+# ## Regras deste notebook
+# 1. **Não altera nada que já existe.** Nenhum arquivo, planilha, raster ou resultado anterior é sobrescrito.
+#    Tudo o que este notebook grava vai para uma pasta nova:
+#    `03_resultados/estratificacao_cobertura_premio_mapbiomas/` (dentro da pasta da pesquisa no Drive).
+# 2. **Não inventa dado.** Se um insumo não é encontrado, o município sai daquela etapa e o motivo vai para
+#    `07_checagens/exclusoes.csv`. Se faltar algo estrutural (asset, legenda), a célula para com uma mensagem.
+# 3. **Reusa os mesmos insumos da Tabela Final Holística**: `tarefa3_*_limiar027.csv` + `tarefa3_*_fase4_rodada6.csv`,
+#    os `dNBR_bruto_*` (limiar 0,27), os `MapBiomasFogo_bruto_*_ago2024.tif` e os focos já clusterizados.
+# 4. **Nenhuma linha de deleção recursiva** (`rmtree`, `rm -rf`) existe aqui. Isso é regra do projeto.
+#
+# ## Como rodar
+# - Rode de cima para baixo. **Cada etapa grava sua saída em disco** e, se o Colab cair, basta rodar de novo
+#   desde o início: as etapas já concluídas são puladas (marcadores em `_marcadores/`). Para refazer uma etapa,
+#   coloque o nome dela em `FORCAR` (seção 0.3).
+# - Antes da primeira execução, preencha na seção 0.3: `GEE_PROJECT`, `ASSET_COBERTURA_COL10_1` e
+#   `ASSET_FOGO_COL4_MENSAL`. **Não preencha de memória**: confira no catálogo oficial do MapBiomas.
+# - A etapa 3 (permutação D4) tem um passo de conferência manual de uma única vez (`CONFIRMO_MAPEAMENTO_D4`).
+#   Ele existe porque a função original de permutação é lida do notebook `08_05`, e o notebook precisa saber o
+#   que passar em cada argumento dela. O passo é **validado**: a função tem que reproduzir os p-valores antigos
+#   (cluster × dNBR) antes de ser usada com o MapBiomas.
+#
+# ## Estrutura
+# 0. Configuração · 1. Limites municipais · 2. Polígonos de cluster + checagem D6 · 3. Permutação cluster × MapBiomas (D4)
+# · 4. Exportação GEE alinhada à grade de cada dNBR · 5. Zonas Z1–Z4, estatísticas e sensibilidades
+# · 6. Validação visual · 7. Checagens · 8. Figuras · 9. RELATORIO.md
+
+# %% [markdown]
+# ## 0. Configuração
+# ### 0.1 Bibliotecas e registro de versões
+# Instala só o que o Colab não traz (`rasterio`) e grava as versões de tudo em `00_config/versoes.json`.
+
+# %%
+import os, sys, json, re, time, math, ast, inspect, hashlib, fnmatch, warnings, subprocess, platform
+import unicodedata, datetime as dt
+from pathlib import Path
+
+def _instalar_se_faltar(modulo, pacote=None):
+    """Instala um pacote via pip só se o import falhar (não reinstala o que já existe)."""
+    try:
+        __import__(modulo)
+    except ImportError:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', pacote or modulo], check=True)
+
+for _m, _p in [('rasterio', None), ('geopandas', None), ('shapely', None), ('pyproj', None),
+               ('scipy', None), ('openpyxl', None), ('matplotlib', None)]:
+    _instalar_se_faltar(_m, _p)
+
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import shapely
+from shapely.geometry import mapping
+from shapely.ops import unary_union
+import pyproj
+import rasterio
+from rasterio.features import rasterize
+from rasterio.warp import reproject, Resampling
+from rasterio.transform import Affine
+import scipy
+from scipy import stats
+import matplotlib
+warnings.filterwarnings('ignore', category=RuntimeWarning)
+
+VERSOES = {
+    'data_execucao': dt.datetime.now().isoformat(timespec='seconds'),
+    'python': platform.python_version(),
+    'numpy': np.__version__, 'pandas': pd.__version__, 'geopandas': gpd.__version__,
+    'shapely': shapely.__version__, 'pyproj': pyproj.__version__, 'rasterio': rasterio.__version__,
+    'gdal': rasterio.__gdal_version__, 'scipy': scipy.__version__, 'matplotlib': matplotlib.__version__,
+}
+print(json.dumps(VERSOES, indent=2))
+
+# %% [markdown]
+# ### 0.2 Drive e Earth Engine
+# Monta o Drive (sem apagar nada; `force_remount` não é usado) e inicializa o Earth Engine.
+# **Preencha `GEE_PROJECT`** com o ID do seu projeto Cloud registrado no Earth Engine.
+
+# %%
+GEE_PROJECT = ''   # <PREENCHER> ID do projeto Google Cloud com Earth Engine habilitado
+
+EM_COLAB = 'google.colab' in sys.modules
+if EM_COLAB and not os.path.isdir('/content/gdrive/MyDrive'):
+    from google.colab import drive
+    drive.mount('/content/gdrive')
+
+_instalar_se_faltar('ee', 'earthengine-api')
+import ee
+assert GEE_PROJECT, 'Preencha GEE_PROJECT (seção 0.2) antes de rodar.'
+try:
+    ee.Initialize(project=GEE_PROJECT)
+except Exception:
+    ee.Authenticate()
+    ee.Initialize(project=GEE_PROJECT)
+VERSOES['earthengine_api'] = ee.__version__
+print('[GEE] inicializado no projeto', GEE_PROJECT)
+
+# %% [markdown]
+# ### 0.3 Parâmetros
+# **Asset IDs: em branco de propósito.** Onde conferir:
+# - **Cobertura Coleção 10.1**: página "Mapas e Dados → Coleções → Coleção 10" de `brasil.mapbiomas.org`
+#   (seção "Acesso via Google Earth Engine") ou o repositório oficial `github.com/mapbiomas/user-toolkit`.
+#   O asset é uma `ee.Image` com uma banda por ano (`classification_<ano>`); este notebook confere isso.
+# - **MapBiomas Fogo Coleção 4, mensal**: `brasil.mapbiomas.org` → "Fogo" → "Coleção 4", ou
+#   `github.com/mapbiomas/brazil-fire`. O `CONTEXTO_PROJETO.md` registra que o produto mensal da Col. 4 tem
+#   **1 banda por ano** e o **valor do pixel = mês (1–12)**; este notebook confere isso antes de usar.
+#
+# **Legenda oficial (códigos → classes):** o notebook tenta extrair os códigos da planilha oficial de estatísticas
+# da Coleção 10.1 que já está no seu Drive. Se ela não trouxer o código numérico do pixel, baixe a legenda
+# oficial da Coleção 10 (CSV/XLSX, mesma página do MapBiomas) e indique o caminho em `CAMINHO_LEGENDA_OFICIAL`.
+
+# %%
+ASSET_COBERTURA_COL10_1 = ''        # <PREENCHER no catálogo oficial> ee.Image, bandas classification_<ano>
+ASSET_FOGO_COL4_MENSAL  = ''        # <PREENCHER no catálogo oficial> ee.Image, 1 banda/ano, pixel = mês
+BANDA_FOGO_MENSAL_2024  = ''        # vazio = detecta automaticamente a banda de 2024 (e mostra qual escolheu)
+BANDAS_COBERTURA        = {2023: '', 2024: ''}   # vazio = detecta 'classification_2023/2024'
+CAMINHO_LEGENDA_OFICIAL = ''        # opcional: caminho no Drive para a legenda oficial da Coleção 10
+
+# Parâmetros metodológicos (decisões aprovadas — ver RELATORIO.md, seção Decisões)
+LIMIAR_DNBR = 0.27                  # D1: limite inferior da classe moderada-baixa (Key & Benson, 2006)
+NO_DATA_DNBR = -9999                # nodata dos dNBR_bruto (08_11, NO_DATA)
+TOL_AREA_D6 = 0.01                  # D6: tolerância de reprodução da "Área ST-DBSCAN" (1%)
+BUFFERS_SENS_KM = [1, 2, 3]         # D6: sensibilidade de Recall/IoU
+EPS_KM_PADRAO = 3.0                 # eps espacial do ST-DBSCAN oficial (06_11/08_11)
+ANO_COB_PRINCIPAL, ANO_COB_SENS = 2024, 2023
+N_BOOT = 10_000                     # bootstrap do IC95 da mediana
+SEMENTE = 20240823                  # semente fixa (bootstrap e teste de Monte Carlo da Etapa 6)
+N_MONTE_CARLO_QUI2 = 10_000
+CRS_AREA_IGUAL = 'ESRI:102033'      # South America Albers Equal Area: correção de área por município
+
+# Réplica dos parâmetros do dNBR (08_11, célula 3) — usados no D5 (datas) e no D7 (Pitangueiras padrão)
+S2_COLECAO = 'COPERNICUS/S2_SR_HARMONIZED'
+JANELA_PRE, JANELA_POS = ('2024-07-01', '2024-08-01'), ('2024-09-01', '2024-10-01')
+NIVEIS_NUVEM_FALLBACK = [20, 40, 60, 80]
+COBERTURA_MINIMA_PCT = 50
+ESCALA_DNBR_M = 20
+
+FORCAR = set()   # ex.: {'etapa2_clusters'} para refazer só essa etapa
+
+# Nomes legados de arquivo (08_00, célula 2: NOME_FOCOS_OVERRIDE / NOME_CATALOGO_OVERRIDE)
+NOME_FOCOS_OVERRIDE = {'Pitangueiras': 'focos_stdbscan_anual_estacao_seca_pitangueiras_2018_2024_v01.csv'}
+NOME_CATALOGO_OVERRIDE = {'Pitangueiras': 'catalogo_eventos_stdbscan_anual_estacao_seca_pitangueiras_2018_2024_v01.csv'}
+
+ROTULO_NEGATIVO = 'sem agrupamento em agosto de 2024'   # D3
+
+# %% [markdown]
+# ### 0.4 Pastas, índice do Drive e funções utilitárias
+# - Localiza a pasta base da pesquisa (mesma lógica do `08_06`) e cria a pasta nova de saída.
+# - Faz **um** índice de todos os arquivos do Drive (cacheado em `00_config/indice_drive.csv`), para não
+#   varrer o Drive a cada busca. Quando um nome aparece em mais de uma pasta, usa o **mais recente**
+#   (armadilha nº 4 do `CONTEXTO_PROJETO.md`) e registra a escolha em `00_config/insumos_usados.csv`.
+
+# %%
+MYDRIVE = Path('/content/gdrive/MyDrive')
+
+def _norm_casefold(s):
+    return unicodedata.normalize('NFC', s).casefold()
+
+def localizar_base():
+    for cand in (MYDRIVE / 'Vida academica' / 'Pesquisa_Cientifica_Fev26Out27',
+                 MYDRIVE / 'Vida acadêmica' / 'Pesquisa_Cientifica_Fev26Out27',
+                 MYDRIVE / 'Pesquisa_Cientifica_Fev26Out27'):
+        if cand.is_dir():
+            return cand
+    for item in os.listdir(MYDRIVE):
+        if _norm_casefold(item) == _norm_casefold('Vida acadêmica'):
+            cand = MYDRIVE / item / 'Pesquisa_Cientifica_Fev26Out27'
+            if cand.is_dir():
+                return cand
+    raise FileNotFoundError('Pasta base da pesquisa (Pesquisa_Cientifica_Fev26Out27) não encontrada no MyDrive.')
+
+BASE = localizar_base()
+OUT = BASE / '03_resultados' / 'estratificacao_cobertura_premio_mapbiomas'
+SUB = {k: OUT / k for k in ['00_config', '01_municipios', '02_clusters', '03_permutacao', '04_gee',
+                            '05_zonas', '06_validacao_visual', '07_checagens', '08_figuras', '_marcadores']}
+for p in SUB.values():
+    p.mkdir(parents=True, exist_ok=True)
+(SUB['05_zonas'] / 'por_municipio').mkdir(exist_ok=True)
+for _s in ['cobertura', 'fogo_mensal', 'dnbr_padrao']:
+    (SUB['04_gee'] / _s).mkdir(exist_ok=True)
+(SUB['00_config'] / 'versoes.json').write_text(json.dumps(VERSOES, indent=2), encoding='utf-8')
+print('[BASE]', BASE)
+print('[SAÍDA]', OUT)
+
+# ---- índice do Drive (uma varredura, cacheada) ----
+ARQ_INDICE = SUB['00_config'] / 'indice_drive.csv'
+if ARQ_INDICE.exists() and 'indice' not in FORCAR:
+    INDICE = pd.read_csv(ARQ_INDICE)
+else:
+    _linhas = []
+    for raiz, dirs, arqs in os.walk(MYDRIVE):
+        if str(raiz).startswith(str(OUT)):          # nunca usa a própria saída como insumo
+            continue
+        for a in arqs:
+            p = os.path.join(raiz, a)
+            try:
+                st = os.stat(p)
+                _linhas.append((a, p, st.st_mtime, st.st_size))
+            except OSError:
+                pass
+    INDICE = pd.DataFrame(_linhas, columns=['nome', 'caminho', 'mtime', 'bytes'])
+    INDICE.to_csv(ARQ_INDICE, index=False)
+print(f'[índice] {len(INDICE):,} arquivos no Drive')
+
+_INSUMOS = {}
+def achar(padrao, obrigatorio=True, todos=False):
+    """Procura no índice por nome (padrão fnmatch, sem diferenciar maiúsculas). Devolve o mais recente."""
+    m = INDICE[INDICE['nome'].str.lower().apply(lambda n: fnmatch.fnmatch(n, padrao.lower()))]
+    if m.empty:
+        if obrigatorio:
+            raise FileNotFoundError(f'Não achei "{padrao}" no Drive.')
+        return [] if todos else None
+    m = m.sort_values('mtime', ascending=False)
+    if todos:
+        return list(m['caminho'])
+    esc = m.iloc[0]
+    _INSUMOS[padrao] = {'caminho': esc['caminho'], 'mtime': dt.datetime.fromtimestamp(esc['mtime']).isoformat(),
+                        'bytes': int(esc['bytes']), 'n_copias': len(m)}
+    pd.DataFrame.from_dict(_INSUMOS, orient='index').rename_axis('padrao').to_csv(SUB['00_config'] / 'insumos_usados.csv')
+    return esc['caminho']
+
+# ---- marcadores de etapa (retomada após queda do Colab) ----
+def etapa_feita(nome):
+    return (SUB['_marcadores'] / f'{nome}.ok').exists() and nome not in FORCAR
+
+def marcar_etapa(nome, info=''):
+    (SUB['_marcadores'] / f'{nome}.ok').write_text(f'{dt.datetime.now().isoformat()} {info}', encoding='utf-8')
+
+# ---- registro de exclusões e decisões dinâmicas ----
+ARQ_EXCL = SUB['07_checagens'] / 'exclusoes.csv'
+def registrar_exclusao(etapa, municipio, motivo):
+    lin = pd.DataFrame([{'etapa': etapa, 'municipio': municipio, 'motivo': motivo}])
+    antigo = pd.read_csv(ARQ_EXCL) if ARQ_EXCL.exists() else pd.DataFrame(columns=lin.columns)
+    pd.concat([antigo, lin]).drop_duplicates(['etapa', 'municipio']).to_csv(ARQ_EXCL, index=False)
+    print(f'  [EXCLUÍDO] {etapa} · {municipio}: {motivo}')
+
+ARQ_DEC = SUB['00_config'] / 'decisoes_dinamicas.json'
+def registrar_decisao(chave, texto):
+    d = json.loads(ARQ_DEC.read_text(encoding='utf-8')) if ARQ_DEC.exists() else {}
+    d[chave] = texto
+    ARQ_DEC.write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding='utf-8')
+
+def norm_nome(s):
+    """'São_José do Rio Preto' -> 'sao jose do rio preto' (para casar nomes entre fontes)."""
+    s = unicodedata.normalize('NFKD', str(s)).encode('ascii', 'ignore').decode()
+    return re.sub(r'\s+', ' ', s.replace('_', ' ')).strip().lower()
+
+def ler_csv(caminho):
+    df = pd.read_csv(caminho, encoding='utf-8-sig')
+    df.columns = [c.strip() for c in df.columns]
+    return df
+
+# %% [markdown]
+# ### 0.5 Utilitários de raster
+# - `ler_dnbr`: lê um `dNBR_bruto` e devolve valores, máscara de válidos e o perfil (grade nativa, D2).
+# - `para_grade`: reamostra qualquer raster para a grade do dNBR por **vizinho mais próximo** (D2).
+# - `mascara_poligono`: rasteriza um polígono na grade (centro do pixel dentro do polígono).
+# - `fator_area_igual`: razão área(Albers igual-área)/área(CRS da grade) do município, para corrigir a área
+#   nominal do pixel (decisão registrada: a grade fica nativa, só a área em km² é corrigida).
+
+# %%
+def ler_dnbr(caminho):
+    with rasterio.open(caminho) as src:
+        a = src.read(1).astype('float32')
+        perfil = src.profile.copy()
+        nd = src.nodata
+    valido = np.isfinite(a)
+    if nd is not None:
+        valido &= (a != nd)
+    return a, valido, perfil
+
+def para_grade(caminho_ou_array, perfil_destino, src_transform=None, src_crs=None, nodata_dst=np.nan,
+               dtype='float32'):
+    """Reamostra para a grade do dNBR (vizinho mais próximo). Aceita caminho de raster ou array+transform+crs."""
+    dst = np.full((perfil_destino['height'], perfil_destino['width']), nodata_dst, dtype=dtype)
+    if isinstance(caminho_ou_array, (str, Path)):
+        with rasterio.open(caminho_ou_array) as src:
+            arr = src.read(1).astype(dtype)
+            src_transform, src_crs, src_nd = src.transform, src.crs, src.nodata
+    else:
+        arr, src_nd = caminho_ou_array.astype(dtype), None
+    reproject(arr, dst, src_transform=src_transform, src_crs=src_crs, src_nodata=src_nd,
+              dst_transform=perfil_destino['transform'], dst_crs=perfil_destino['crs'],
+              dst_nodata=nodata_dst, resampling=Resampling.nearest)
+    return dst
+
+def mascara_poligono(geom, perfil, crs_geom='EPSG:4326'):
+    g = gpd.GeoSeries([geom], crs=crs_geom).to_crs(perfil['crs']).iloc[0]
+    if g.is_empty:
+        return np.zeros((perfil['height'], perfil['width']), bool)
+    return rasterize([(mapping(g), 1)], out_shape=(perfil['height'], perfil['width']),
+                     transform=perfil['transform'], fill=0, dtype='uint8', all_touched=False).astype(bool)
+
+def area_pixel_nominal_km2(perfil):
+    t = perfil['transform']
+    return abs(t.a * t.e - t.b * t.d) / 1e6
+
+def fator_area_igual(geom_4326, crs_grade):
+    s = gpd.GeoSeries([geom_4326], crs='EPSG:4326')
+    return float(s.to_crs(CRS_AREA_IGUAL).area.iloc[0] / s.to_crs(crs_grade).area.iloc[0])
+
+def salvar_tif(caminho, arr, perfil, dtype=None, nodata=None, descricoes=None):
+    p = perfil.copy()
+    arr = arr if arr.ndim == 3 else arr[None]
+    p.update(count=arr.shape[0], dtype=dtype or arr.dtype, nodata=nodata, compress='deflate', tiled=True,
+             blockxsize=256, blockysize=256, driver='GTiff')
+    tmp = str(caminho) + '.parcial'
+    with rasterio.open(tmp, 'w', **p) as dst:
+        dst.write(arr.astype(p['dtype']))
+        if descricoes:
+            for i, d in enumerate(descricoes, 1):
+                dst.set_band_description(i, d)
+    os.replace(tmp, caminho)   # grava atômico: arquivo só aparece completo
+
+# %% [markdown]
+# ### 0.6 Lista dos 63 municípios e números da Tabela Final (insumos exatos da Tabela)
+# Lê os mesmos CSVs que alimentaram a Tabela Final (conferido na Etapa 0: 63/63 em Área dNBR; 52/52 em
+# Recall, IoU, CompMB e Área ST-DBSCAN). Calcula o Recall pela fórmula da Tabela e o critério antigo
+# (Recall ≥ 50% **ou** p < 0,05, com o p da permutação cluster × dNBR). Os 11 sem cluster recebem o rótulo D3.
+
+# %%
+T3 = pd.concat([ler_csv(achar('tarefa3_comparacao_mapbiomas_fogo_limiar027.csv')).assign(grupo_amostra='30 originais'),
+                ler_csv(achar('tarefa3_comparacao_mapbiomas_fogo_fase4_rodada6.csv')).assign(grupo_amostra='33 novos')],
+               ignore_index=True)
+T2 = pd.concat([ler_csv(achar('tarefa2_significancia_permutacao_limiar027.csv')),
+                ler_csv(achar('tarefa2_significancia_permutacao_fase4_rodada6.csv'))], ignore_index=True)
+assert len(T3) == 63, f'Esperava 63 municípios na Tarefa 3, achei {len(T3)}'
+
+MUN = T3.rename(columns={'municipio': 'label'}).copy()
+MUN['tem_cluster'] = MUN['status'].eq('valido_com_cluster')
+MUN['rotulo'] = np.where(MUN['tem_cluster'], 'com agrupamento em agosto de 2024', ROTULO_NEGATIVO)
+MUN['recall_tabela_pct'] = np.where(
+    MUN['area_mapbiomas_km2'] > 0.001,
+    100 * (MUN['area_mapbiomas_km2'] - MUN['MapBiomas_nao_capturado_cluster_km2']) / MUN['area_mapbiomas_km2'], np.nan)
+MUN.loc[~MUN['tem_cluster'], 'recall_tabela_pct'] = np.nan
+MUN = MUN.merge(T2[['municipio', 'p_valor', 'n_permutacoes', 'resolucao_permutacao_m', 'iou_real_grade_nativa']]
+                .rename(columns={'municipio': 'label', 'p_valor': 'p_cluster_x_dnbr_tabela',
+                                 'iou_real_grade_nativa': 'iou_cluster_x_dnbr_tabela'}), on='label', how='left')
+MUN['positivo_criterio_antigo'] = MUN['tem_cluster'] & ((MUN['recall_tabela_pct'] >= 50) |
+                                                         (MUN['p_cluster_x_dnbr_tabela'] < 0.05))
+MUN.to_csv(SUB['00_config'] / 'municipios_63.csv', index=False)
+print(MUN['rotulo'].value_counts().to_string())
+LABELS = list(MUN['label'])
+LABELS_CLUSTER = list(MUN.loc[MUN['tem_cluster'], 'label'])
+
+# %% [markdown]
+# ## 1. Limites municipais IBGE e checagem dos 63
+# Usa o mesmo shapefile do `08_11` (`SP_Municipios_2024`). Casa cada um dos 63 pelo nome normalizado,
+# exige casamento único e grava `01_municipios/municipios_63.gpkg` (EPSG:4326) com a área em km²
+# no CRS de área igual (ESRI:102033).
+
+# %%
+ARQ_MUN_GPKG = SUB['01_municipios'] / 'municipios_63.gpkg'
+if not etapa_feita('etapa1_municipios'):
+    shp = achar('SP_Municipios_2024.shp')
+    gm = gpd.read_file(shp)
+    campo_nome = next((c for c in ['NM_MUN', 'NM_MUNICIP', 'NOME', 'NOME_MUN', 'MUNICIPIO', 'NM_MUNICIPIO', 'municipio']
+                       if c in gm.columns), None)
+    campo_cod = next((c for c in ['CD_MUN', 'CD_GEOCMU', 'CD_MUNICIP', 'GEOCODIGO', 'CD_IBGE'] if c in gm.columns), None)
+    assert campo_nome, f'Campo de nome não encontrado. Colunas: {list(gm.columns)}'
+    gm['_n'] = gm[campo_nome].map(norm_nome)
+    linhas = []
+    for lab in LABELS:
+        sub = gm[gm['_n'] == norm_nome(lab)]
+        if len(sub) != 1:
+            raise RuntimeError(f'[Etapa 1] "{lab}" casou com {len(sub)} polígonos no shapefile — conferir antes de seguir.')
+        r = sub.iloc[0]
+        linhas.append({'label': lab, 'nome_ibge': r[campo_nome],
+                       'codigo_ibge': (str(r[campo_cod]) if campo_cod else None), 'geometry': r.geometry})
+    G = gpd.GeoDataFrame(linhas, crs=gm.crs).to_crs('EPSG:4326')
+    G['geometry'] = G.geometry.make_valid()
+    G['area_km2_albers'] = G.to_crs(CRS_AREA_IGUAL).area / 1e6
+    G.to_file(ARQ_MUN_GPKG, driver='GPKG')
+    registrar_decisao('etapa1_shapefile', f'Limites: {shp} (campo nome={campo_nome}, código={campo_cod}).')
+    marcar_etapa('etapa1_municipios', f'{len(G)} municípios')
+G_MUN = gpd.read_file(ARQ_MUN_GPKG).set_index('label')
+print(f'[Etapa 1] {len(G_MUN)}/63 municípios casados com o limite IBGE.')
+
+def geom_mun(label):
+    return G_MUN.loc[label, 'geometry']
+
+def epsg_utm_sirgas2000(lon):
+    """Igual ao 08_11: zona UTM sul pela longitude -> EPSG SIRGAS 2000."""
+    return 31960 + int((lon + 180) // 6) + 1
+
+# %% [markdown]
+# ## 2. Polígonos de cluster (D6) e checagem de reprodução da "Área ST-DBSCAN"
+# Reconstrução **igual à do `08_00`/`08_06`**: focos de `focos_stdbscan_<m>_2018_2024.csv` com `ano == 2024`,
+# `mes == 8` e `cluster != -1`, deduplicados por `id_bdq` (ou lat/lon); buffer de `eps_space_km` (catálogo de
+# eventos, padrão 3 km) sobre cada foco; união dissolvida.
+#
+# **Checagem D6 (antes de qualquer análise):** a área tem que reproduzir `area_cluster_km2` da Tarefa 3
+# (= "Área ST-DBSCAN" da Tabela) nos 52 municípios com **erro ≤ 1%**. Como o CRS métrico e o recorte usados
+# originalmente não estão no código acessível, testamos variantes em ordem fixa (a primeira é a do `08_06`:
+# EPSG:5880, sem recorte). Fica a **primeira variante que passa nos 52**. Se nenhuma passar, a célula **para**
+# e mostra a tabela de desvios. Também gera os polígonos de 1 e 2 km para a sensibilidade.
+
+# %%
+def carregar_focos_cluster_ago24(label):
+    nome = NOME_FOCOS_OVERRIDE.get(label, f'focos_stdbscan_{label.lower()}_2018_2024.csv')
+    caminho = achar(nome, obrigatorio=False)
+    if caminho is None:
+        return None, None, None
+    df = ler_csv(caminho)
+    col_lon = 'longitude' if 'longitude' in df.columns else 'lon'
+    col_lat = 'latitude' if 'latitude' in df.columns else 'lat'
+    ago = df[(df['ano'] == 2024) & (df['mes'] == 8) & (df['cluster'] != -1)].copy()
+    chave = 'id_bdq' if 'id_bdq' in ago.columns else [col_lat, col_lon]
+    ago = ago.drop_duplicates(subset=chave)
+    g = gpd.GeoDataFrame(ago, geometry=gpd.points_from_xy(ago[col_lon], ago[col_lat]), crs='EPSG:4326')
+    return g, caminho, (chave if isinstance(chave, str) else '+'.join(chave))
+
+def eps_do_catalogo(label):
+    """Igual ao obter_eps_km do 08_06: linha ano=2024, mes_inicio=8 do catálogo; senão 3,0 km."""
+    nome = NOME_CATALOGO_OVERRIDE.get(label, f'catalogo_eventos_stdbscan_{label.lower()}_2018_2024.csv')
+    caminho = achar(nome, obrigatorio=False)
+    try:
+        if caminho is not None:
+            cat = ler_csv(caminho)
+            sub = cat[(cat['ano'] == 2024) & (cat['mes_inicio'] == 8)]
+            if not sub.empty and 'eps_space_km' in sub.columns:
+                return float(sub['eps_space_km'].iloc[0]), 'catálogo'
+    except Exception:
+        pass
+    return EPS_KM_PADRAO, 'padrão 3,0 km'
+
+VARIANTES_D6 = [('EPSG:5880', False), ('UTM', False), (CRS_AREA_IGUAL, False),
+                ('EPSG:5880', True), ('UTM', True), (CRS_AREA_IGUAL, True)]
+
+def poligono_cluster(focos, raio_m, crs_metrico, recortar, label):
+    g = focos.to_crs(crs_metrico)
+    pol = unary_union(list(g.geometry.buffer(raio_m)))
+    if recortar:
+        pol = pol.intersection(gpd.GeoSeries([geom_mun(label)], crs='EPSG:4326').to_crs(crs_metrico).iloc[0])
+    return pol
+
+ARQ_D6 = SUB['02_clusters'] / 'd6_reproducao_area_st_dbscan.csv'
+if not etapa_feita('etapa2_clusters'):
+    focos_cache, linhas = {}, []
+    for lab in LABELS_CLUSTER:
+        focos, cam, chave = carregar_focos_cluster_ago24(lab)
+        if focos is None or focos.empty:
+            registrar_exclusao('etapa2_clusters', lab, 'arquivo de focos clusterizados não encontrado ou sem foco de cluster em ago/24')
+            continue
+        eps, origem_eps = eps_do_catalogo(lab)
+        focos_cache[lab] = (focos, eps)
+        utm = f'EPSG:{epsg_utm_sirgas2000(geom_mun(lab).centroid.x)}'
+        ref = float(MUN.set_index('label').loc[lab, 'area_cluster_km2'])
+        lin = {'label': lab, 'arquivo_focos': cam, 'chave_dedup': chave, 'n_focos': len(focos), 'eps_km': eps,
+               'origem_eps': origem_eps, 'area_tabela_km2': ref}
+        for crs, rec in VARIANTES_D6:
+            crs_ef = utm if crs == 'UTM' else crs
+            a = poligono_cluster(focos, eps * 1000, crs_ef, rec, lab).area / 1e6
+            lin[f'area__{crs}__{"recorte" if rec else "sem_recorte"}'] = a
+        linhas.append(lin)
+    D6 = pd.DataFrame(linhas)
+    cols_var = [c for c in D6.columns if c.startswith('area__')]
+    for c in cols_var:
+        D6['desvio_rel__' + c[6:]] = (D6[c] - D6['area_tabela_km2']).abs() / D6['area_tabela_km2']
+    D6.to_csv(ARQ_D6, index=False)
+
+    escolhida = None
+    for crs, rec in VARIANTES_D6:
+        col = f'desvio_rel__{crs}__{"recorte" if rec else "sem_recorte"}'
+        n_ok = int((D6[col] <= TOL_AREA_D6).sum())
+        print(f'  variante {crs:12s} {"com recorte" if rec else "sem recorte":12s}: {n_ok}/{len(D6)} dentro de 1%  '
+              f'(pior desvio {100 * D6[col].max():.2f}%)')
+        if escolhida is None and n_ok == len(LABELS_CLUSTER) == len(D6):
+            escolhida = (crs, rec)
+    if escolhida is None:
+        raise RuntimeError(
+            '[D6] PARADA: nenhuma variante reproduziu a "Área ST-DBSCAN" da Tabela nos 52 municípios com erro ≤ 1%. '
+            f'Desvios por município e variante em {ARQ_D6}. Reportar antes de seguir (decisão D6).')
+    crs_sel, rec_sel = escolhida
+    registrar_decisao('D6_variante', f'Polígono do cluster = buffer de eps (3 km) sobre os focos de ago/24, dissolvido, '
+                                     f'CRS métrico {crs_sel}, {"com" if rec_sel else "sem"} recorte no município: '
+                                     f'primeira variante (ordem fixa) que reproduziu a Área ST-DBSCAN nos 52 com erro ≤ 1%.')
+    # Polígonos finais: eps (=3 km) + 1 e 2 km para sensibilidade, guardados em EPSG:4326
+    for km in BUFFERS_SENS_KM:
+        regs = []
+        for lab, (focos, eps) in focos_cache.items():
+            utm = f'EPSG:{epsg_utm_sirgas2000(geom_mun(lab).centroid.x)}'
+            crs_ef = utm if crs_sel == 'UTM' else crs_sel
+            raio = eps * 1000 if km == 3 else km * 1000
+            pol = poligono_cluster(focos, raio, crs_ef, rec_sel, lab)
+            regs.append({'label': lab, 'buffer_km': km, 'raio_m': raio, 'area_km2_crs_metrico': pol.area / 1e6,
+                         'geometry': gpd.GeoSeries([pol], crs=crs_ef).to_crs('EPSG:4326').iloc[0]})
+        gpd.GeoDataFrame(regs, crs='EPSG:4326').to_file(SUB['02_clusters'] / f'clusters_buffer_{km}km.gpkg', driver='GPKG')
+    marcar_etapa('etapa2_clusters', f'{crs_sel} recorte={rec_sel}')
+
+CLUSTERS = {km: gpd.read_file(SUB['02_clusters'] / f'clusters_buffer_{km}km.gpkg').set_index('label')
+            for km in BUFFERS_SENS_KM}
+print(f'[Etapa 2] polígonos de cluster prontos para {len(CLUSTERS[3])} municípios. Tabela D6: {ARQ_D6}')
+
+# %% [markdown]
+# ## 3. Permutação cluster × MapBiomas Fogo (D4) e sensibilidade de Recall/IoU (D6)
+# ### 3.1 Insumos na grade de cada dNBR
+# - dNBR original (`dNBR_bruto_<m>_2024.tif`), na grade nativa de 20 m (D2).
+# - MapBiomas Fogo agosto/2024 (`MapBiomasFogo_bruto_<m>_ago2024.tif`, o mesmo da Tabela), reamostrado para
+#   a grade do dNBR por vizinho mais próximo. Na Etapa 0 isso reproduziu a área da Tarefa 3
+#   (Trabiju: 770 px de 20 m = 0,308 km²).
+
+# %%
+def caminho_dnbr(label, versao='original'):
+    if versao == 'padrao':      # D7: versão paralela gerada na Etapa 4
+        p = SUB['04_gee'] / 'dnbr_padrao' / f'dNBR_padrao_{label}_2024.tif'
+        return str(p) if p.exists() else None
+    return achar(f'dNBR_bruto_{label}_2024.tif', obrigatorio=False)
+
+def caminho_mb_agosto(label):
+    return achar(f'MapBiomasFogo_bruto_{label}_ago2024.tif', obrigatorio=False)
+
+def mb_agosto_bruto_na_grade(label, perfil):
+    return para_grade(caminho_mb_agosto(label), perfil)
+
+def mb_agosto_na_grade(label, perfil):
+    """Máscara queimado/não queimado na grade do dNBR. O raster bruto só tem 0/1 numa pequena área e NaN no
+    resto do município: NaN = pixel não queimado (o produto mascara o não queimado), e a Tarefa 3 conta só o
+    valor 1 (Trabiju: 770 px = 0,308 km²). Por isso a 'validade' do MapBiomas é o município inteiro."""
+    m = mb_agosto_bruto_na_grade(label, perfil)
+    return (m == 1), np.ones(m.shape, bool)
+
+# %% [markdown]
+# ### 3.2 Recall e IoU cluster × MapBiomas (agosto/2024) recalculados, e sensibilidade 1/2/3 km
+# Fórmula da Tabela (conferida na Etapa 0, 52/52): interseção = pixels MapBiomas (grade de 20 m) com centro
+# dentro do polígono; Recall = interseção / área MapBiomas; IoU = interseção / (MapBiomas + polígono − interseção),
+# com a **área inteira do polígono** (sem recorte, como na Tabela). Áreas nominais de pixel, como na Tarefa 3.
+# O resultado de 3 km é comparado com a Tabela (desvio reportado; não é critério de parada).
+
+# %%
+ARQ_SENS = SUB['03_permutacao'] / 'sensibilidade_buffer_recall_iou.csv'
+if not etapa_feita('etapa3_recall_iou'):
+    linhas = []
+    for lab in CLUSTERS[3].index:
+        cd = caminho_dnbr(lab)
+        if cd is None or caminho_mb_agosto(lab) is None:
+            registrar_exclusao('etapa3_recall_iou', lab, 'dNBR_bruto ou MapBiomasFogo_bruto não encontrado')
+            continue
+        _, _, perfil = ler_dnbr(cd)
+        mb, _ = mb_agosto_na_grade(lab, perfil)
+        px = area_pixel_nominal_km2(perfil)
+        a_mb = mb.sum() * px
+        for km in BUFFERS_SENS_KM:
+            pol = CLUSTERS[km].loc[lab]
+            inter = (mb & mascara_poligono(pol.geometry, perfil)).sum() * px
+            a_pol = float(pol['area_km2_crs_metrico'])
+            linhas.append({'label': lab, 'buffer_km': km, 'area_mb_km2': a_mb, 'area_poligono_km2': a_pol,
+                           'intersecao_km2': inter,
+                           'recall_pct': 100 * inter / a_mb if a_mb > 0.001 else np.nan,
+                           'iou': inter / (a_mb + a_pol - inter) if (a_mb + a_pol - inter) > 0 else np.nan})
+    S = pd.DataFrame(linhas).merge(MUN[['label', 'recall_tabela_pct', 'IoU_cluster_x_MapBiomas']], on='label')
+    S['desvio_recall_pp_vs_tabela'] = np.where(S['buffer_km'] == 3, S['recall_pct'] - S['recall_tabela_pct'], np.nan)
+    S['desvio_iou_vs_tabela'] = np.where(S['buffer_km'] == 3, S['iou'] - S['IoU_cluster_x_MapBiomas'], np.nan)
+    S.to_csv(ARQ_SENS, index=False)
+    marcar_etapa('etapa3_recall_iou')
+S_RECALL = pd.read_csv(ARQ_SENS)
+_s3 = S_RECALL[S_RECALL['buffer_km'] == 3]
+print(f'[3.2] reprodução com 3 km: |desvio Recall| mediano {np.nanmedian(_s3["desvio_recall_pp_vs_tabela"].abs()):.2f} p.p., '
+      f'máximo {np.nanmax(_s3["desvio_recall_pp_vs_tabela"].abs()):.2f} p.p.')
+
+# %% [markdown]
+# ### 3.3 Localizar a função ORIGINAL de permutação (D4)
+# A permutação que gerou o p da Tabela (cluster × dNBR, 999 permutações, grade de 100 m) está no notebook
+# `08_05Comparativo_Oficial_IoUJaccardPixels_CORRIGIDO_v3.ipynb` (30 originais) e no `08_04…33cidades.ipynb`.
+# Esta célula **lê esses notebooks do Drive** (com o Drive montado não há limite de tamanho), encontra a(s)
+# função(ões) de permutação pela árvore sintática (`ast`), as constantes literais (nº de permutações, semente,
+# resolução) e os **pontos de chamada**, e grava tudo em `03_permutacao/funcao_original_extraida.py`.
+# **Nada da lógica é reescrito**: a função é executada a partir do texto original.
+
+# %%
+NOTEBOOKS_ORIGINAIS_D4 = ['08_05Comparativo_Oficial_IoUJaccardPixels_CORRIGIDO_v3.ipynb',
+                          '08_04Comparativo_Fase4_Rodada6_33cidades.ipynb']
+NOME_FUNCAO_PERMUTACAO = ''      # vazio = usa a única candidata encontrada; se houver mais de uma, preencha
+
+def _blocos_codigo(caminho):
+    nb = json.load(open(caminho, encoding='utf-8'))
+    out = []
+    for i, c in enumerate(nb.get('cells', [])):
+        if c.get('cell_type') != 'code':
+            continue
+        src = ''.join(c['source']) if isinstance(c['source'], list) else c['source']
+        limpo = '\n'.join(('# ' + l) if l.lstrip().startswith(('!', '%')) else l for l in src.split('\n'))
+        try:
+            out.append((i, limpo, ast.parse(limpo)))
+        except SyntaxError:
+            pass
+    return out
+
+def extrair_codigo_original(caminho):
+    defs, imports, consts, chamadas = {}, [], {}, []
+    blocos = _blocos_codigo(caminho)
+    for i, src, arv in blocos:
+        for no in arv.body:
+            seg = ast.get_source_segment(src, no)
+            if isinstance(no, (ast.Import, ast.ImportFrom)):
+                imports.append(seg)
+            elif isinstance(no, ast.Assign) and len(no.targets) == 1 and isinstance(no.targets[0], ast.Name):
+                try:
+                    consts[no.targets[0].id] = {'valor': ast.literal_eval(no.value), 'celula': i, 'linha': no.lineno}
+                except Exception:
+                    pass
+        for no in ast.walk(arv):
+            if isinstance(no, ast.FunctionDef):
+                defs[no.name] = {'celula': i, 'linha': no.lineno, 'fonte': ast.get_source_segment(src, no)}
+    cand = [n for n, d in defs.items() if 'perm' in n.lower() or 'permut' in (d['fonte'] or '').lower()]
+    for i, src, arv in blocos:
+        for no in ast.walk(arv):
+            if isinstance(no, ast.Call) and isinstance(no.func, ast.Name) and no.func.id in cand:
+                chamadas.append({'celula': i, 'linha': no.lineno, 'funcao': no.func.id,
+                                 'chamada': ast.get_source_segment(src, no)})
+    return defs, imports, consts, cand, chamadas
+
+EXTRAIDO = {}
+for nome_nb in NOTEBOOKS_ORIGINAIS_D4:
+    cam = achar(nome_nb, obrigatorio=False)
+    if cam is None:
+        print(f'[D4] não achei {nome_nb} no Drive'); continue
+    EXTRAIDO[nome_nb] = dict(zip(['defs', 'imports', 'consts', 'cand', 'chamadas'], extrair_codigo_original(cam)))
+    EXTRAIDO[nome_nb]['caminho'] = cam
+assert EXTRAIDO, '[D4] Nenhum dos notebooks originais foi encontrado — D4 não pode reusar a função original.'
+
+REF_NB = NOTEBOOKS_ORIGINAIS_D4[0] if NOTEBOOKS_ORIGINAIS_D4[0] in EXTRAIDO else next(iter(EXTRAIDO))
+E = EXTRAIDO[REF_NB]
+cands = [NOME_FUNCAO_PERMUTACAO] if NOME_FUNCAO_PERMUTACAO else E['cand']
+if len(cands) != 1:
+    raise RuntimeError(f'[D4] Candidatas a função de permutação em {REF_NB}: {E["cand"]}. '
+                       'Preencha NOME_FUNCAO_PERMUTACAO com a que gerou a tarefa2 e rode de novo.')
+NOME_FUNC = cands[0]
+
+with open(SUB['03_permutacao'] / 'funcao_original_extraida.py', 'w', encoding='utf-8') as f:
+    f.write(f'# Extraído sem alteração de: {E["caminho"]}\n# Função: {NOME_FUNC} '
+            f'(célula {E["defs"][NOME_FUNC]["celula"]}, linha {E["defs"][NOME_FUNC]["linha"]} da célula)\n\n')
+    f.write(E['defs'][NOME_FUNC]['fonte'] + '\n\n# ---- constantes literais do notebook ----\n')
+    for k, v in E['consts'].items():
+        f.write(f'# {k} = {v["valor"]!r}   (célula {v["celula"]}, linha {v["linha"]})\n')
+    f.write('\n# ---- pontos de chamada ----\n')
+    for c in E['chamadas']:
+        f.write(f'# célula {c["celula"]}, linha {c["linha"]}: {c["chamada"]}\n')
+# Mesma função nos dois notebooks?
+_h = {nb: hashlib.sha1((e['defs'].get(NOME_FUNC, {}).get('fonte') or '').encode()).hexdigest()[:12]
+      for nb, e in EXTRAIDO.items()}
+registrar_decisao('D4_funcao_original', f'Função {NOME_FUNC} extraída de {REF_NB}; hash do texto por notebook: {_h}.')
+print(E['defs'][NOME_FUNC]['fonte'])
+print('\nPONTOS DE CHAMADA NO ORIGINAL:')
+for c in E['chamadas']:
+    print(f'  célula {c["celula"]}, linha {c["linha"]}: {c["chamada"]}')
+print('\nCONSTANTES (nº de permutações, semente, resolução etc.):',
+      {k: v['valor'] for k, v in E['consts'].items() if re.search(r'PERM|SEED|SEMENTE|RESOL|RANDOM|N_', k, re.I)})
+
+# %% [markdown]
+# ### 3.4 Executar a função original e conferir o mapeamento dos argumentos
+# A função é carregada no namespace a partir do texto original (imports + constantes literais + funções).
+# O notebook **sugere** o que passar em cada argumento pelo nome do argumento. **Leia os pontos de chamada
+# acima, ajuste `MAPEAMENTO_D4` se preciso e marque `CONFIRMO_MAPEAMENTO_D4 = True`.**
+#
+# Fichas disponíveis: `CLUSTER_GEOM` (shapely no CRS do dNBR), `CLUSTER_GDF`, `CLUSTER_MASK` (máscara na grade),
+# `REF_MASK` (dNBR ≥ 0,27 ou MapBiomas, booleano), `REF_ARRAY` (dNBR em float; MapBiomas como 1,0/0,0),
+# `REF_PATH` (caminho do raster: o dNBR original, ou o MapBiomas gravado na grade do dNBR no **mesmo formato
+# do dNBR**, valor 1,0 = queimado, então qualquer `>= 0,27` interno vira exatamente a máscara do MapBiomas),
+# `TRANSFORM`, `CRS`, `PROFILE`, `LIMIAR`, `MUNICIPIO_GEOM`, `FOCOS_GDF`, `NOME`, ou `('LITERAL', valor)`.
+# Argumentos não mapeados usam o padrão da própria função.
+
+# %%
+NS_ORIG = {'__name__': 'original_08_05'}
+for imp in E['imports']:
+    try:
+        exec(imp, NS_ORIG)
+    except Exception as e:
+        print('  [import ignorado]', imp.split('\n')[0], '->', type(e).__name__)
+for k, v in E['consts'].items():
+    NS_ORIG[k] = v['valor']
+for n, d in E['defs'].items():
+    try:
+        exec(d['fonte'], NS_ORIG)
+    except Exception as e:
+        print('  [def não carregada]', n, '->', type(e).__name__, e)
+FUNC_PERM = NS_ORIG[NOME_FUNC]
+ASSINATURA = inspect.signature(FUNC_PERM)
+print('Assinatura original:', NOME_FUNC, ASSINATURA)
+
+def sugerir_mapeamento(assinatura):
+    sug = {}
+    for nome, p in assinatura.parameters.items():
+        n = nome.lower()
+        ref = any(k in n for k in ['dnbr', 'queim', 'ref', 'alvo', 'burn', 'mapbiomas', 'raster'])
+        if 'cluster' in n and any(k in n for k in ['mask', 'mascara', 'arr', 'bin']):
+            sug[nome] = 'CLUSTER_MASK'
+        elif 'cluster' in n and 'gdf' in n:
+            sug[nome] = 'CLUSTER_GDF'
+        elif 'cluster' in n or 'geom' in n and 'mun' not in n:
+            sug[nome] = 'CLUSTER_GEOM'
+        elif ref and any(k in n for k in ['path', 'caminho', 'tif', 'arquivo']):
+            sug[nome] = 'REF_PATH'
+        elif ref and any(k in n for k in ['mask', 'mascara', 'bin']):
+            sug[nome] = 'REF_MASK'
+        elif ref:
+            sug[nome] = 'REF_ARRAY'
+        elif 'transform' in n:
+            sug[nome] = 'TRANSFORM'
+        elif n in ('crs', 'crs_raster', 'crs_metrico'):
+            sug[nome] = 'CRS'
+        elif 'perfil' in n or 'profile' in n:
+            sug[nome] = 'PROFILE'
+        elif 'limiar' in n or 'threshold' in n:
+            sug[nome] = 'LIMIAR'
+        elif 'mun' in n:
+            sug[nome] = 'MUNICIPIO_GEOM'
+        elif 'foco' in n:
+            sug[nome] = 'FOCOS_GDF'
+        elif p.default is inspect.Parameter.empty:
+            sug[nome] = '??? (obrigatório, sem sugestão)'
+    return sug
+
+MAPEAMENTO_D4 = {}               # deixe vazio para usar a sugestão, ou escreva o mapeamento final aqui
+CONFIRMO_MAPEAMENTO_D4 = False   # marque True depois de conferir com os pontos de chamada (3.3)
+TOL_P_VALIDACAO = 0.02           # tolerância de reprodução dos p antigos (cluster × dNBR); ver relatório
+
+MAP_D4 = MAPEAMENTO_D4 or sugerir_mapeamento(ASSINATURA)
+print('Mapeamento em uso:', json.dumps(MAP_D4, indent=2, ensure_ascii=False))
+if not CONFIRMO_MAPEAMENTO_D4:
+    raise RuntimeError('[D4] Confira o mapeamento acima contra os pontos de chamada do original e marque '
+                       'CONFIRMO_MAPEAMENTO_D4 = True (passo único). Nada foi calculado ainda.')
+assert not any(str(v).startswith('???') for v in MAP_D4.values()), '[D4] Há argumento obrigatório sem mapeamento.'
+
+def _fichas(label, referencia):
+    """Monta os objetos que podem ser passados à função original, para referencia 'dnbr' ou 'mb'."""
+    cd = caminho_dnbr(label)
+    dn, val, perfil = ler_dnbr(cd)
+    pol = CLUSTERS[3].loc[label].geometry
+    pol_crs = gpd.GeoSeries([pol], crs='EPSG:4326').to_crs(perfil['crs'])
+    focos, _, _ = carregar_focos_cluster_ago24(label)
+    if referencia == 'dnbr':
+        ref_mask, ref_arr, ref_path = (dn >= LIMIAR_DNBR) & val, np.where(val, dn, np.nan), cd
+    else:
+        mb, _ = mb_agosto_na_grade(label, perfil)
+        ref_mask = mb & val
+        ref_arr = np.where(val, mb.astype('float32'), np.nan)
+        ref_path = SUB['03_permutacao'] / 'mb_na_grade_dnbr' / f'MB_agosto_formato_dnbr_{label}.tif'
+        ref_path.parent.mkdir(exist_ok=True)
+        if not ref_path.exists():
+            salvar_tif(ref_path, np.where(val, mb.astype('float32'), NO_DATA_DNBR).astype('float32'), perfil,
+                       dtype='float32', nodata=NO_DATA_DNBR)
+        ref_path = str(ref_path)
+    return {'CLUSTER_GEOM': pol_crs.iloc[0], 'CLUSTER_GDF': gpd.GeoDataFrame(geometry=pol_crs),
+            'CLUSTER_MASK': mascara_poligono(pol, perfil), 'REF_MASK': ref_mask, 'REF_ARRAY': ref_arr,
+            'REF_PATH': ref_path, 'TRANSFORM': perfil['transform'], 'CRS': perfil['crs'], 'PROFILE': perfil,
+            'LIMIAR': LIMIAR_DNBR, 'NOME': label,
+            'MUNICIPIO_GEOM': gpd.GeoSeries([geom_mun(label)], crs='EPSG:4326').to_crs(perfil['crs']).iloc[0],
+            'FOCOS_GDF': focos.to_crs(perfil['crs']) if focos is not None else None}
+
+def chamar_original(label, referencia):
+    f = _fichas(label, referencia)
+    kwargs = {k: (v[1] if isinstance(v, tuple) and v[0] == 'LITERAL' else f[v]) for k, v in MAP_D4.items()}
+    return FUNC_PERM(**kwargs)
+
+def _numeros(o, caminho=()):
+    """Lista (caminho, valor) de todos os números dentro do retorno da função (dict/tupla/lista/Series)."""
+    if isinstance(o, pd.Series):
+        o = o.to_dict()
+    if isinstance(o, dict):
+        return [x for k, v in o.items() for x in _numeros(v, caminho + (k,))]
+    if isinstance(o, (list, tuple)):
+        return [x for i, v in enumerate(o) for x in _numeros(v, caminho + (i,))]
+    if isinstance(o, (int, float, np.integer, np.floating)) and not isinstance(o, bool):
+        return [(caminho, float(o))]
+    return []
+
+def _pegar(o, caminho):
+    for k in caminho:
+        o = o.to_dict() if isinstance(o, pd.Series) else o
+        o = o[k]
+    return float(o)
+
+# %% [markdown]
+# ### 3.5 Validação: a função original reproduz os p antigos (cluster × dNBR)?
+# Roda a função na ordem original da `tarefa2` com a referência = dNBR ≥ 0,27. O campo do retorno que contém o
+# p-valor é **descoberto** comparando com o p da `tarefa2` do primeiro município. Se algum p sair da tolerância,
+# a célula **para**: o mapeamento está errado e o D4 não pode ser rodado.
+
+# %%
+ARQ_VAL_D4 = SUB['03_permutacao'] / 'd4_validacao_reproducao_p_cluster_x_dnbr.csv'
+CAMPO_P = None
+if not etapa_feita('etapa3_validacao_d4'):
+    ordem = [m for m in T2['municipio'] if m in CLUSTERS[3].index]
+    linhas = []
+    for lab in ordem:
+        p_tab = float(MUN.set_index('label').loc[lab, 'p_cluster_x_dnbr_tabela'])
+        ret = chamar_original(lab, 'dnbr')
+        if CAMPO_P is None:
+            nums = _numeros(ret)
+            dif = sorted(nums, key=lambda cv: abs(cv[1] - p_tab))
+            assert dif and abs(dif[0][1] - p_tab) <= TOL_P_VALIDACAO, \
+                f'[D4] Nenhum número do retorno bate com o p da tarefa2 em {lab} (p={p_tab}). Retorno: {ret!r}'
+            CAMPO_P = dif[0][0]
+            registrar_decisao('D4_campo_p', f'p-valor lido do campo {CAMPO_P!r} do retorno de {NOME_FUNC}.')
+        p = _pegar(ret, CAMPO_P)
+        linhas.append({'label': lab, 'p_tabela_cluster_x_dnbr': p_tab, 'p_reproduzido': p, 'dif': p - p_tab})
+        print(f'  {lab:28s} p_tabela={p_tab:.4f}  p_reproduzido={p:.4f}')
+    V = pd.DataFrame(linhas)
+    V.to_csv(ARQ_VAL_D4, index=False)
+    (SUB['03_permutacao'] / 'campo_p.json').write_text(json.dumps(list(CAMPO_P)), encoding='utf-8')
+    n_exato = int((V['dif'].abs() <= 1e-9).sum())
+    if (V['dif'].abs() > TOL_P_VALIDACAO).any():
+        raise RuntimeError(f'[D4] PARADA: a função original NÃO reproduziu os p antigos em '
+                           f'{list(V.loc[V["dif"].abs() > TOL_P_VALIDACAO, "label"])}. Ver {ARQ_VAL_D4}.')
+    registrar_decisao('D4_validacao', f'Reprodução dos p cluster × dNBR: {n_exato}/{len(V)} idênticos; '
+                                      f'maior diferença {V["dif"].abs().max():.4f} (tolerância {TOL_P_VALIDACAO}).')
+    marcar_etapa('etapa3_validacao_d4', f'{n_exato}/{len(V)} exatos')
+CAMPO_P = tuple(json.loads((SUB['03_permutacao'] / 'campo_p.json').read_text()))
+print('[3.5] validação ok:', (SUB['_marcadores'] / 'etapa3_validacao_d4.ok').read_text())
+
+# %% [markdown]
+# ### 3.6 D4: mesma função, mesma ordem, referência = MapBiomas Fogo agosto/2024 → critério recalculado
+# Gera a **tabela nova** `criterio_recalculado_lado_a_lado.csv`: critério antigo (Recall ≥ 50% ou p cluster × dNBR
+# < 0,05) e critério recalculado (Recall_MB ≥ 50% **ou** p_MB < 0,05). A Tabela Final Holística não é tocada.
+
+# %%
+ARQ_D4 = SUB['03_permutacao'] / 'permutacao_cluster_x_mapbiomas.csv'
+ARQ_CRIT = OUT / 'criterio_recalculado_lado_a_lado.csv'
+if not etapa_feita('etapa3_d4'):
+    ordem = [m for m in T2['municipio'] if m in CLUSTERS[3].index]
+    linhas = []
+    for lab in ordem:
+        ret = chamar_original(lab, 'mb')
+        linhas.append({'label': lab, 'p_cluster_x_mapbiomas': _pegar(ret, CAMPO_P), 'retorno_bruto': repr(ret)[:500]})
+        print(f'  {lab:28s} p_MB={linhas[-1]["p_cluster_x_mapbiomas"]:.4f}')
+    pd.DataFrame(linhas).to_csv(ARQ_D4, index=False)
+    marcar_etapa('etapa3_d4')
+P_MB = pd.read_csv(ARQ_D4)
+CRIT = MUN[['label', 'grupo_amostra', 'rotulo', 'tem_cluster', 'recall_tabela_pct', 'IoU_cluster_x_MapBiomas',
+            'p_cluster_x_dnbr_tabela', 'positivo_criterio_antigo']].merge(
+    P_MB[['label', 'p_cluster_x_mapbiomas']], on='label', how='left')
+CRIT['positivo_criterio_recalculado'] = CRIT['tem_cluster'] & ((CRIT['recall_tabela_pct'] >= 50) |
+                                                               (CRIT['p_cluster_x_mapbiomas'] < 0.05))
+CRIT['mudou'] = CRIT['positivo_criterio_antigo'] != CRIT['positivo_criterio_recalculado']
+CRIT.rename(columns={'recall_tabela_pct': 'recall_mb_pct', 'IoU_cluster_x_MapBiomas': 'iou_cluster_x_mb'}).to_csv(ARQ_CRIT, index=False)
+print(f'[D4] positivos: antigo {int(CRIT["positivo_criterio_antigo"].sum())}/63 · recalculado '
+      f'{int(CRIT["positivo_criterio_recalculado"].sum())}/63 · mudaram {int(CRIT["mudou"].sum())}')
+
+# %% [markdown]
+# ## 4. Earth Engine: Cobertura 2023/2024 e MapBiomas Fogo mensal na grade de cada dNBR
+# ### 4.1 Conferência dos assets (preenchidos na seção 0.3)
+# Confere que a Cobertura tem as bandas de 2023 e 2024 e que o Fogo mensal tem uma banda de 2024 cujos valores
+# são meses (0–12). Se algo não bater, para: nada é preenchido de memória.
+
+# %%
+assert ASSET_COBERTURA_COL10_1 and ASSET_FOGO_COL4_MENSAL, \
+    'Preencha ASSET_COBERTURA_COL10_1 e ASSET_FOGO_COL4_MENSAL (seção 0.3) conferindo no catálogo oficial do MapBiomas.'
+
+def _banda_do_ano(bandas, ano, informada):
+    if informada:
+        assert informada in bandas, f'Banda {informada} não existe. Bandas: {bandas}'
+        return informada
+    m = [b for b in bandas if re.search(rf'(^|\D){ano}$', b)]
+    assert len(m) == 1, f'Não consegui escolher uma banda única de {ano} entre {bandas}. Preencha o parâmetro.'
+    return m[0]
+
+IMG_COB_ASSET = ee.Image(ASSET_COBERTURA_COL10_1)
+BANDAS_COB_DISP = IMG_COB_ASSET.bandNames().getInfo()
+BANDA_COB = {ano: _banda_do_ano(BANDAS_COB_DISP, ano, BANDAS_COBERTURA.get(ano)) for ano in (2023, 2024)}
+IMG_FOGO_ASSET = ee.Image(ASSET_FOGO_COL4_MENSAL)
+BANDAS_FOGO_DISP = IMG_FOGO_ASSET.bandNames().getInfo()
+BANDA_FOGO = _banda_do_ano(BANDAS_FOGO_DISP, 2024, BANDA_FOGO_MENSAL_2024)
+
+_geo_teste = ee.Geometry(mapping(geom_mun('Pitangueiras')))
+_hist = IMG_FOGO_ASSET.select(BANDA_FOGO).reduceRegion(ee.Reducer.frequencyHistogram(), _geo_teste, 30,
+                                                       maxPixels=1e9).getInfo()
+_valores = sorted(int(float(k)) for k in (list(_hist.values())[0] or {}).keys())
+assert set(_valores) <= set(range(0, 13)), f'Banda {BANDA_FOGO} não parece codificar meses (valores: {_valores}).'
+registrar_decisao('assets', f'Cobertura: {ASSET_COBERTURA_COL10_1} bandas {BANDA_COB}; Fogo mensal: '
+                            f'{ASSET_FOGO_COL4_MENSAL} banda {BANDA_FOGO} (valores observados em Pitangueiras: {_valores}).')
+print('[4.1] Cobertura:', BANDA_COB, '| Fogo mensal:', BANDA_FOGO, 'valores', _valores)
+
+# %% [markdown]
+# ### 4.2 Legenda oficial da Coleção 10 (códigos confirmados em arquivo oficial, não de memória)
+# Fonte 1: `CAMINHO_LEGENDA_OFICIAL`, se informado. Fonte 2: a planilha oficial de estatísticas da Col. 10.1 já
+# presente no Drive, **se** ela trouxer o código numérico do pixel. Os grupos são atribuídos pelo **nome oficial**
+# da classe (inglês ou português). Grava `04_gee/legenda_oficial_usada.csv`.
+
+# %%
+ARQ_LEG = SUB['04_gee'] / 'legenda_oficial_usada.csv'
+
+def _limpar_nome_classe(s):
+    return re.sub(r'^\s*\d+(\.\d+)*\.?\s*', '', str(s)).strip()
+
+def carregar_legenda_oficial():
+    fontes = [CAMINHO_LEGENDA_OFICIAL] if CAMINHO_LEGENDA_OFICIAL else []
+    fontes.append(achar('MAPBIOMAS_BRAZIL-COVERAGE_STATISTICS-COL.10.1-MUNICIPALITIES_STATES_BIOMES.xlsx', obrigatorio=False))
+    for fonte in [f for f in fontes if f]:
+        planilhas = (pd.read_excel(fonte, sheet_name=None, nrows=50) if str(fonte).lower().endswith(('xls', 'xlsx'))
+                     else {'csv': pd.read_csv(fonte, nrows=50)})
+        for aba, cab in planilhas.items():
+            col_cod = next((c for c in cab.columns if str(c).strip().lower() in
+                            ('class', 'class_id', 'id', 'pixel_value', 'codigo', 'código', 'value', 'classe_id')
+                            and pd.api.types.is_integer_dtype(cab[c].dropna())), None)
+            col_nome = next((c for c in cab.columns if str(c).strip().lower() in
+                             ('class_level_4', 'class_name', 'description', 'classe', 'descricao', 'descrição',
+                              'nome', 'name', 'level_4')), None)
+            if col_cod is None or col_nome is None:
+                continue
+            if str(fonte).lower().endswith(('xls', 'xlsx')):
+                df = pd.read_excel(fonte, sheet_name=aba, usecols=[col_cod, col_nome])
+            else:
+                df = pd.read_csv(fonte, usecols=[col_cod, col_nome])
+            df = df.dropna().drop_duplicates()
+            df = pd.DataFrame({'codigo': df[col_cod].astype(int), 'classe_nome': df[col_nome].map(_limpar_nome_classe)})
+            df = df.drop_duplicates('codigo')
+            df['fonte'] = f'{fonte} [aba {aba}; colunas {col_cod}/{col_nome}]'
+            return df
+    raise RuntimeError('[4.2] Nenhuma fonte oficial com código numérico de classe foi encontrada. Baixe a legenda '
+                       'oficial da Coleção 10 (MapBiomas) e preencha CAMINHO_LEGENDA_OFICIAL (seção 0.3).')
+
+GRUPOS_POR_NOME = {
+    'Vegetação nativa': ['forest formation', 'savanna formation', 'mangrove', 'floodable forest',
+                         'wooded sandbank vegetation', 'wetland', 'grassland', 'hypersaline tidal flat',
+                         'herbaceous sandbank vegetation', 'rocky outcrop', 'other non forest formations',
+                         'formacao florestal', 'formacao savanica', 'mangue', 'floresta alagavel', 'restinga arborea',
+                         'restinga arborizada', 'campo alagado e area pantanosa', 'formacao campestre', 'apicum',
+                         'restinga herbacea', 'afloramento rochoso', 'outras formacoes nao florestais',
+                         'outra formacao nao florestal'],
+    'Pastagem': ['pasture', 'pastagem'],
+    'Cana-de-açúcar': ['sugar cane', 'cana'],
+    'Outras lavouras temporárias': ['soybean', 'soja', 'rice', 'arroz', 'cotton', 'algodao', 'algodao (beta)',
+                                    'cotton (beta)', 'other temporary crops', 'outras lavouras temporarias'],
+    'Lavouras perenes': ['coffee', 'cafe', 'citrus', 'palm oil', 'dende', 'other perennial crops',
+                         'outras lavouras perenes'],
+    'Silvicultura': ['forest plantation', 'silvicultura'],
+    'Mosaico de usos': ['mosaic of uses', 'mosaico de usos'],
+    'Área não vegetada/urbana': ['beach, dune and sand spot', 'praia, duna e areal', 'urban area', 'area urbanizada',
+                                 'mining', 'mineracao', 'photovoltaic power plant', 'photovoltaic project',
+                                 'usina fotovoltaica', 'other non vegetated areas', 'outras areas nao vegetadas',
+                                 'outra area nao vegetada'],
+    'Água': ['river, lake and ocean', 'rio, lago e oceano', 'aquaculture', 'aquicultura'],
+}
+ORDEM_GRUPOS = ['Água', 'Cana-de-açúcar', 'Silvicultura', 'Pastagem', 'Outras lavouras temporárias',
+                'Vegetação nativa', 'Lavouras perenes', 'Área não vegetada/urbana', 'Mosaico de usos', 'Sem classe']
+_NOME2GRUPO = {norm_nome(n): g for g, ns in GRUPOS_POR_NOME.items() for n in ns}
+
+if not ARQ_LEG.exists() or 'legenda' in FORCAR:
+    LEG = carregar_legenda_oficial()
+    LEG['grupo'] = LEG['classe_nome'].map(lambda s: _NOME2GRUPO.get(norm_nome(s)))
+    LEG.loc[LEG['classe_nome'].map(norm_nome).isin(['not observed', 'nao observado']), 'grupo'] = 'Sem classe'
+    LEG.to_csv(ARQ_LEG, index=False)
+LEG = pd.read_csv(ARQ_LEG)
+COD2NOME = dict(zip(LEG['codigo'], LEG['classe_nome']))
+COD2GRUPO = dict(zip(LEG['codigo'], LEG['grupo']))
+COD2NOME[0], COD2GRUPO[0] = 'Sem classe (0/no-data)', 'Sem classe'
+print(LEG[['codigo', 'classe_nome', 'grupo']].to_string(index=False))
+
+# %% [markdown]
+# ### 4.3 Datas reais das imagens pré/pós (D5) e dNBR padrão de Pitangueiras (D7)
+# Réplica da seleção de cenas do `08_11` (célula 3): Sentinel-2 SR harmonizado, julho × setembro/2024, fallback de
+# nuvem 20→40→60→80% e cobertura válida mínima de 50% no município. Para cada município grava as datas de todas
+# as cenas pré e pós. **Conferência**: a média do dNBR replicado no município tem que bater com a média do
+# `dNBR_bruto` (tolerância 0,005); se não bater, as datas ficam marcadas como "não confirmadas".
+#
+# **Meses do MapBiomas Fogo para Z1–Z3 (D5):** todo mês com pelo menos um dia no intervalo
+# [última data pré, primeira data pós].
+#
+# **D7:** para Pitangueiras, o dNBR replicado (mesmos parâmetros e datas) é baixado recortado no município, em
+# grade UTM de 20 m alinhada a múltiplos de 20 m: `04_gee/dnbr_padrao/dNBR_padrao_Pitangueiras_2024.tif`.
+
+# %%
+S2 = ee.ImageCollection(S2_COLECAO)
+
+def replicar_dnbr(g):
+    for lim in NIVEIS_NUVEM_FALLBACK:
+        antes = S2.filterBounds(g).filterDate(*JANELA_PRE).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', lim))
+        depois = S2.filterBounds(g).filterDate(*JANELA_POS).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', lim))
+        if antes.size().getInfo() == 0 or depois.size().getInfo() == 0:
+            continue
+        dnbr = (antes.median().normalizedDifference(['B8', 'B12'])
+                .subtract(depois.median().normalizedDifference(['B8', 'B12'])).rename('dNBR').clip(g).toFloat())
+        frac = dnbr.mask().rename('dNBR').reduceRegion(ee.Reducer.mean(), g, 100, maxPixels=1e9,
+                                                         bestEffort=True).getInfo().get('dNBR')
+        cob = 0.0 if frac is None else 100 * float(frac)
+        if cob >= COBERTURA_MINIMA_PCT:
+            return dnbr, antes, depois, lim, cob
+    return None
+
+def _datas(colecao):
+    ms = colecao.aggregate_array('system:time_start').getInfo()
+    return sorted({dt.datetime.fromtimestamp(m / 1000, dt.timezone.utc).date() for m in ms})
+
+def meses_no_intervalo(d0, d1):
+    out, d = [], dt.date(d0.year, d0.month, 1)
+    while d <= d1:
+        out.append(d.month)
+        d = dt.date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+    return out
+
+def grade_municipio_utm(label, passo=ESCALA_DNBR_M):
+    """Grade UTM SIRGAS 2000 de 20 m, alinhada a múltiplos de 20 m, cobrindo o município (para o D7)."""
+    epsg = epsg_utm_sirgas2000(geom_mun(label).centroid.x)
+    b = gpd.GeoSeries([geom_mun(label)], crs='EPSG:4326').to_crs(epsg).total_bounds
+    x0, y1 = math.floor(b[0] / passo) * passo, math.ceil(b[3] / passo) * passo
+    x1, y0 = math.ceil(b[2] / passo) * passo, math.floor(b[1] / passo) * passo
+    return {'driver': 'GTiff', 'crs': rasterio.crs.CRS.from_epsg(epsg), 'transform': Affine(passo, 0, x0, 0, -passo, y1),
+            'width': int((x1 - x0) / passo), 'height': int((y1 - y0) / passo), 'count': 1, 'dtype': 'float32'}
+
+def compute_pixels_grade(imagem, perfil, dtype, bloco=1024):
+    """Baixa a imagem do GEE exatamente na grade (CRS + transform) do perfil, em blocos (limite do computePixels).
+    Reamostragem = padrão do Earth Engine (vizinho mais próximo)."""
+    H, W, t = perfil['height'], perfil['width'], perfil['transform']
+    epsg = rasterio.crs.CRS.from_user_input(perfil['crs']).to_epsg()
+    crs_req = {'crsCode': f'EPSG:{epsg}'} if epsg else {'crsWkt': rasterio.crs.CRS.from_user_input(perfil['crs']).to_wkt()}
+    nb = imagem.bandNames().size().getInfo()
+    out = np.zeros((nb, H, W), dtype)
+    for r0 in range(0, H, bloco):
+        for c0 in range(0, W, bloco):
+            h, w = min(bloco, H - r0), min(bloco, W - c0)
+            tt = t * Affine.translation(c0, r0)
+            req = {'expression': imagem, 'fileFormat': 'NUMPY_NDARRAY',
+                   'grid': {'dimensions': {'width': w, 'height': h},
+                            'affineTransform': {'scaleX': tt.a, 'shearX': tt.b, 'translateX': tt.c,
+                                                'shearY': tt.d, 'scaleY': tt.e, 'translateY': tt.f}, **crs_req}}
+            for tent in range(6):
+                try:
+                    arr = ee.data.computePixels(req)
+                    break
+                except Exception:
+                    if tent == 5:
+                        raise
+                    time.sleep(2 ** tent)
+            for i, nome in enumerate(arr.dtype.names):
+                out[i, r0:r0 + h, c0:c0 + w] = arr[nome]
+    return out
+
+ARQ_DATAS = SUB['04_gee'] / 'd5_datas_imagens_e_meses.csv'
+if not etapa_feita('etapa4_datas'):
+    linhas = []
+    for lab in LABELS:
+        g = ee.Geometry(mapping(geom_mun(lab)))
+        r = replicar_dnbr(g)
+        if r is None:
+            registrar_exclusao('etapa4_datas', lab, 'réplica do dNBR sem cena válida (fallback até 80%)')
+            continue
+        dnbr_ee, antes, depois, lim, cob = r
+        d_pre, d_pos = _datas(antes), _datas(depois)
+        meses = meses_no_intervalo(max(d_pre), min(d_pos))
+        lin = {'label': lab, 'nuvem_max_pct_usada': lim, 'cobertura_valida_pct': cob,
+               'n_cenas_pre': len(d_pre), 'n_cenas_pos': len(d_pos),
+               'datas_pre': ';'.join(map(str, d_pre)), 'datas_pos': ';'.join(map(str, d_pos)),
+               'ultima_pre': str(max(d_pre)), 'primeira_pos': str(min(d_pos)), 'meses_mb_d5': ';'.join(map(str, meses))}
+        cd = caminho_dnbr(lab)
+        if cd is not None:
+            dn, val, perfil = ler_dnbr(cd)
+            mm = mascara_poligono(geom_mun(lab), perfil) & val
+            media_local = float(dn[mm].mean()) if mm.any() else np.nan
+            media_ee = dnbr_ee.reduceRegion(ee.Reducer.mean(), g, crs=f'EPSG:{perfil["crs"].to_epsg()}',
+                                            crsTransform=list(perfil['transform'])[:6], maxPixels=1e10).getInfo().get('dNBR')
+            lin.update({'media_dnbr_local': media_local, 'media_dnbr_replicado': media_ee,
+                        'datas_confirmadas': (media_ee is not None and abs(media_ee - media_local) <= 0.005)})
+        linhas.append(lin)
+        if lab == 'Pitangueiras':     # D7
+            arq_p = SUB['04_gee'] / 'dnbr_padrao' / 'dNBR_padrao_Pitangueiras_2024.tif'
+            if not arq_p.exists():
+                perfil_p = grade_municipio_utm(lab)
+                img = dnbr_ee.unmask(NO_DATA_DNBR, sameFootprint=False).clip(g).unmask(NO_DATA_DNBR, sameFootprint=False)
+                arr = compute_pixels_grade(img, perfil_p, 'float32')[0]
+                salvar_tif(arq_p, arr, perfil_p, dtype='float32', nodata=NO_DATA_DNBR, descricoes=['dNBR'])
+        print(f'  {lab:28s} nuvem<{lim}% · pré {len(d_pre)} cenas até {max(d_pre)} · pós desde {min(d_pos)} · meses {meses}')
+    pd.DataFrame(linhas).to_csv(ARQ_DATAS, index=False)
+    marcar_etapa('etapa4_datas')
+DATAS = pd.read_csv(ARQ_DATAS).set_index('label')
+MESES_D5 = {lab: [int(m) for m in str(r['meses_mb_d5']).split(';')] for lab, r in DATAS.iterrows()}
+print(f'[4.3] datas confirmadas pela média do dNBR: {int(DATAS.get("datas_confirmadas", pd.Series()).sum())}/{len(DATAS)}')
+
+# %% [markdown]
+# ### 4.4 Exportação por município, alinhada à grade de cada dNBR (D2)
+# Para cada grade (a do `dNBR_bruto` de cada município e, para Pitangueiras, também a do dNBR padrão do D7)
+# baixa: Cobertura 2023 e 2024 (2 bandas, `uint8`, 0 = sem classe) e Fogo mensal 2024 (valor = mês, 0 = não
+# queimado). Destino: `04_gee/cobertura/` e `04_gee/fogo_mensal/`. Arquivos já baixados são pulados.
+
+# %%
+def versoes_dnbr(label):
+    return ['original', 'padrao'] if label == 'Pitangueiras' else ['original']
+
+IMG_COB = IMG_COB_ASSET.select([BANDA_COB[2023], BANDA_COB[2024]], ['cob_2023', 'cob_2024']).unmask(0).toUint8()
+IMG_FOGO = IMG_FOGO_ASSET.select([BANDA_FOGO], ['mes_2024']).unmask(0).toUint8()
+
+def arq_cob(label, versao):
+    return SUB['04_gee'] / 'cobertura' / f'cobertura_2023_2024_{label}__{versao}.tif'
+
+def arq_fogo(label, versao):
+    return SUB['04_gee'] / 'fogo_mensal' / f'fogo_mensal_2024_{label}__{versao}.tif'
+
+for lab in LABELS:
+    for v in versoes_dnbr(lab):
+        cd = caminho_dnbr(lab, v)
+        if cd is None:
+            registrar_exclusao('etapa4_export', f'{lab}__{v}', 'raster dNBR não encontrado')
+            continue
+        _, _, perfil = ler_dnbr(cd)
+        if not arq_cob(lab, v).exists():
+            salvar_tif(arq_cob(lab, v), compute_pixels_grade(IMG_COB, perfil, 'uint8'), perfil, dtype='uint8',
+                       nodata=None, descricoes=['cobertura_2023', 'cobertura_2024'])
+        if not arq_fogo(lab, v).exists():
+            salvar_tif(arq_fogo(lab, v), compute_pixels_grade(IMG_FOGO, perfil, 'uint8'), perfil, dtype='uint8',
+                       nodata=None, descricoes=['mes_queimado_2024'])
+        print(f'  ok {lab}__{v}')
+marcar_etapa('etapa4_export')
+
+# %% [markdown]
+# ### 4.5 Conferência: Fogo mensal (mês = 8) × `MapBiomasFogo_bruto_*_ago2024.tif`
+# Se o asset mensal informado for o mesmo produto da Tabela, agosto extraído dele tem que coincidir com o raster de
+# agosto já usado. Grava a concordância (IoU e % de pixels iguais) por município em `07_checagens/`.
+
+# %%
+ARQ_CHK_AGO = SUB['07_checagens'] / 'fogo_mensal_agosto_vs_bruto_agosto.csv'
+if not ARQ_CHK_AGO.exists() or 'chk_agosto' in FORCAR:
+    linhas = []
+    for lab in LABELS:
+        cd = caminho_dnbr(lab)
+        if cd is None or caminho_mb_agosto(lab) is None or not arq_fogo(lab, 'original').exists():
+            continue
+        _, val, perfil = ler_dnbr(cd)
+        mm = mascara_poligono(geom_mun(lab), perfil) & val
+        with rasterio.open(arq_fogo(lab, 'original')) as s:
+            m8 = s.read(1) == 8
+        bruto, bruto_val = mb_agosto_na_grade(lab, perfil)
+        dom = mm & bruto_val
+        u = (m8 | bruto)[dom].sum()
+        linhas.append({'label': lab, 'px_mensal_ago': int(m8[dom].sum()), 'px_bruto_ago': int(bruto[dom].sum()),
+                       'iou': (m8 & bruto)[dom].sum() / u if u else np.nan,
+                       'pct_pixels_iguais': 100 * (m8 == bruto)[dom].mean() if dom.any() else np.nan})
+    pd.DataFrame(linhas).to_csv(ARQ_CHK_AGO, index=False)
+print(pd.read_csv(ARQ_CHK_AGO).describe().round(4).to_string())
+
+# %% [markdown]
+# ## 5. Zonas Z1–Z4, composição por classe e estatísticas
+# ### 5.1 Zonas por município (grade nativa do dNBR, recorte no limite IBGE)
+# - **B** = município inteiro (linha de base).
+# - **Z1** = dNBR ≥ 0,27 ∩ MapBiomas · **Z2** = dNBR \ MapBiomas · **Z3** = MapBiomas \ dNBR, dentro do
+#   município e só onde o dNBR é válido.
+# - MapBiomas para Z1–Z3: **principal** = meses do D5 (Fogo mensal); **sensibilidade** = agosto isolado
+#   (`MapBiomasFogo_bruto_*_ago2024.tif`).
+# - **Z4** = polígono do cluster (3 km, D6) ∩ município, e seus cruzamentos com Z1/Z2/Z3 calculados **com agosto**
+#   (D5). Só municípios com cluster.
+# - Cenários: `principal` (Cobertura 2024, meses D5), `sens_cobertura_2023`, `sens_mb_agosto`.
+# - Área: pixels × área nominal × fator de área igual do município (ESRI:102033).
+# Cada município grava `05_zonas/por_municipio/<m>__<versão>.csv` (retomável).
+
+# %%
+CENARIOS = {'principal': (ANO_COB_PRINCIPAL, 'meses_d5'),
+            'sens_cobertura_2023': (ANO_COB_SENS, 'meses_d5'),
+            'sens_mb_agosto': (ANO_COB_PRINCIPAL, 'agosto')}
+CODIGOS_CANA = [c for c, g in COD2GRUPO.items() if g == 'Cana-de-açúcar']
+CODIGOS_SEM_GRUPO = set()
+
+def processar_municipio(label, versao):
+    base = SUB['05_zonas'] / 'por_municipio' / f'{label}__{versao}'
+    arq_z, arq_i, arq_m = Path(f'{base}.csv'), Path(f'{base}__iou_cana.csv'), Path(f'{base}__meta.json')
+    if arq_z.exists() and arq_i.exists() and arq_m.exists() and 'etapa5_zonas' not in FORCAR:
+        return pd.read_csv(arq_z), pd.read_csv(arq_i), json.loads(arq_m.read_text())
+    cd = caminho_dnbr(label, versao)
+    if cd is None or not arq_cob(label, versao).exists() or not arq_fogo(label, versao).exists():
+        registrar_exclusao('etapa5_zonas', f'{label}__{versao}', 'falta dNBR, Cobertura ou Fogo mensal exportado')
+        return None
+    dn, val, perfil = ler_dnbr(cd)
+    mun = mascara_poligono(geom_mun(label), perfil)
+    px_nom = area_pixel_nominal_km2(perfil)
+    px = px_nom * fator_area_igual(geom_mun(label), perfil['crs'])
+    d = (dn >= LIMIAR_DNBR) & val
+    dom = mun & val
+    with rasterio.open(arq_cob(label, versao)) as s:
+        cob = {2023: s.read(1), 2024: s.read(2)}
+    with rasterio.open(arq_fogo(label, versao)) as s:
+        mes = s.read(1)
+    mb_ago_bruto = mb_agosto_bruto_na_grade(label, perfil)
+    mb_ago, mb_ago_val = mb_agosto_na_grade(label, perfil)
+    tem_meses = label in MESES_D5
+    mb_meses = np.isin(mes, MESES_D5[label]) if tem_meses else None
+    tem_cl = label in CLUSTERS[3].index
+    C = (mascara_poligono(CLUSTERS[3].loc[label].geometry, perfil) & mun) if tem_cl else None
+
+    linhas, iou_l = [], []
+    for cen, (ano, jan) in CENARIOS.items():
+        if jan == 'meses_d5' and not tem_meses:
+            registrar_exclusao(f'etapa5_{cen}', f'{label}__{versao}', 'sem datas D5 (réplica do dNBR falhou)')
+            continue
+        mb, dom_s = (mb_meses, dom) if jan == 'meses_d5' else (mb_ago, dom & mb_ago_val)
+        zonas = {'B': mun, 'Z1': d & mb & dom_s, 'Z2': d & ~mb & dom_s, 'Z3': ~d & mb & dom_s}
+        if tem_cl:
+            dA = dom & mb_ago_val
+            zonas.update({'Z4': C & dom, 'Z4∩Z1': C & d & mb_ago & dA, 'Z4∩Z2': C & d & ~mb_ago & dA,
+                          'Z4∩Z3': C & ~d & mb_ago & dA})
+        cv = cob[ano]
+        for z, m in zonas.items():
+            n_tot = int(m.sum())
+            cont = np.bincount(cv[m].ravel(), minlength=256)
+            for cod in np.nonzero(cont)[0]:
+                if COD2GRUPO.get(int(cod)) is None or (isinstance(COD2GRUPO.get(int(cod)), float)):
+                    CODIGOS_SEM_GRUPO.add(int(cod))
+                linhas.append({'label': label, 'versao_dnbr': versao, 'cenario': cen, 'ano_cobertura': ano,
+                               'janela_mb_z1_z3': jan, 'zona': z, 'classe_codigo': int(cod),
+                               'classe_nome': COD2NOME.get(int(cod), f'código {cod} (fora da legenda)'),
+                               'grupo': COD2GRUPO.get(int(cod)), 'n_pixels': int(cont[cod]),
+                               'area_km2': cont[cod] * px, 'area_zona_km2': n_tot * px,
+                               'pct_na_zona': 100 * cont[cod] / n_tot})
+            if n_tot == 0:
+                linhas.append({'label': label, 'versao_dnbr': versao, 'cenario': cen, 'ano_cobertura': ano,
+                               'janela_mb_z1_z3': jan, 'zona': z, 'classe_codigo': np.nan, 'classe_nome': '(zona vazia)',
+                               'grupo': None, 'n_pixels': 0, 'area_km2': 0.0, 'area_zona_km2': 0.0, 'pct_na_zona': np.nan})
+        cana = np.isin(cv, CODIGOS_CANA)
+        uni = (d | mb) & dom_s
+        for nome, sel in (('dentro_cana', cana), ('fora_cana', ~cana)):
+            u = int((uni & sel).sum())
+            iou_l.append({'label': label, 'versao_dnbr': versao, 'cenario': cen, 'recorte': nome,
+                          'area_uniao_km2': u * px, 'area_intersecao_km2': (d & mb & dom_s & sel).sum() * px,
+                          'iou_dnbr_x_mb': ((d & mb & dom_s & sel).sum() / u) if u else np.nan})
+    meta = {'label': label, 'versao_dnbr': versao, 'crs': str(perfil['crs']), 'px_nominal_m2': px_nom * 1e6,
+            'fator_area_igual': px / px_nom, 'px_municipio': int(mun.sum()),
+            'px_dnbr_invalido_no_municipio': int((mun & ~val).sum()),
+            'px_mb_agosto_nan_no_municipio_lido_como_nao_queimado': int((mun & ~np.isfinite(mb_ago_bruto)).sum()),
+            'area_dnbr027_raster_inteiro_nominal_km2': float(d.sum() * px_nom),
+            'area_dnbr027_no_municipio_km2': float((d & mun).sum() * px),
+            'area_mb_agosto_raster_inteiro_nominal_km2': float((mb_ago & mb_ago_val).sum() * px_nom),
+            'area_mb_agosto_no_municipio_km2': float((mb_ago & mun).sum() * px),
+            'area_municipio_grade_km2': float(mun.sum() * px),
+            'area_municipio_poligono_albers_km2': float(G_MUN.loc[label, 'area_km2_albers'])}
+    zdf, idf = pd.DataFrame(linhas), pd.DataFrame(iou_l)
+    zdf.to_csv(arq_z, index=False); idf.to_csv(arq_i, index=False)
+    arq_m.write_text(json.dumps(meta, indent=2), encoding='utf-8')
+    return zdf, idf, meta
+
+R_Z, R_I, R_M = [], [], []
+for lab in LABELS:
+    for v in versoes_dnbr(lab):
+        r = processar_municipio(lab, v)
+        if r is None:
+            continue
+        R_Z.append(r[0]); R_I.append(r[1]); R_M.append(r[2])
+        print(f'  zonas ok: {lab}__{v}')
+TZ, TI, TM = pd.concat(R_Z, ignore_index=True), pd.concat(R_I, ignore_index=True), pd.DataFrame(R_M)
+_sem = sorted(set(TZ.loc[TZ['grupo'].isna() & TZ['classe_codigo'].notna(), 'classe_codigo'].astype(int)))
+if _sem:
+    raise RuntimeError(f'[5.1] Códigos de Cobertura sem grupo na legenda oficial: {_sem}. Conferir {ARQ_LEG} '
+                       'e acrescentar o nome oficial em GRUPOS_POR_NOME (registrar a decisão).')
+TZ.to_csv(OUT / 'tabela_zonas_por_municipio.csv', index=False)
+TI.to_csv(SUB['05_zonas'] / 'iou_dnbr_x_mb_dentro_fora_cana_por_municipio.csv', index=False)
+TM.to_csv(SUB['07_checagens'] / 'meta_por_municipio.csv', index=False)
+marcar_etapa('etapa5_zonas')
+print(f'[5.1] {TZ["label"].nunique()} municípios · {len(TZ):,} linhas em tabela_zonas_por_municipio.csv')
+
+# %% [markdown]
+# ### 5.2 Estatísticas por grupo e zona (unidade amostral = município)
+# Para cada cenário, grupo e zona: mediana de % na zona e de % em B entre municípios; razão de enriquecimento
+# (% na zona / % em B, só onde % em B > 0) por município e sua mediana; **IC 95% por bootstrap** (10.000
+# reamostragens de municípios, semente fixa, percentis 2,5/97,5) para a mediana da razão e da % na zona;
+# **Wilcoxon pareado** (% na zona × % em B, bilateral, `zero_method='wilcox'`). Entram só municípios com a zona
+# não vazia (n). `n_efetivo_wilcoxon` = municípios com diferença ≠ 0. Coluna extra: p ajustado por FDR
+# (Benjamini–Hochberg) dentro do cenário. Para o resumo, Pitangueiras entra com o dNBR original recortado (D7);
+# a versão padrão gera um resumo paralelo.
+
+# %%
+def bootstrap_ic_mediana(x, semente=SEMENTE, n_boot=N_BOOT):
+    x = np.asarray(x, float)
+    x = x[np.isfinite(x)]
+    if len(x) == 0:
+        return np.nan, np.nan
+    rng = np.random.default_rng(semente)
+    meds = np.median(x[rng.integers(0, len(x), (n_boot, len(x)))], axis=1)
+    return float(np.percentile(meds, 2.5)), float(np.percentile(meds, 97.5))
+
+def fdr_bh(p):
+    p = np.asarray(p, float)
+    ok = np.isfinite(p)
+    q = np.full_like(p, np.nan)
+    if ok.sum():
+        ps = p[ok]
+        o = np.argsort(ps)
+        r = ps[o] * len(ps) / (np.arange(len(ps)) + 1)
+        r = np.minimum.accumulate(r[::-1])[::-1]
+        tmp = np.empty_like(ps); tmp[o] = np.minimum(r, 1)
+        q[ok] = tmp
+    return q
+
+def pct_por_grupo(tz):
+    a = tz.dropna(subset=['grupo']).groupby(['label', 'zona', 'grupo'])['area_km2'].sum().unstack('grupo', fill_value=0)
+    az = tz.groupby(['label', 'zona'])['area_zona_km2'].first()
+    a = a.reindex(az.index, fill_value=0)
+    pct = a.div(az.replace(0, np.nan), axis=0) * 100
+    return pct.reindex(columns=[g for g in ORDEM_GRUPOS if g in pct.columns]), az
+
+def resumo_enriquecimento(tz_cen, cenario):
+    pct, az = pct_por_grupo(tz_cen)
+    B = pct.xs('B', level='zona')
+    linhas, enr = [], []
+    for zona in [z for z in ['Z1', 'Z2', 'Z3', 'Z4', 'Z4∩Z1', 'Z4∩Z2', 'Z4∩Z3'] if z in pct.index.get_level_values('zona')]:
+        P = pct.xs(zona, level='zona')
+        P = P[az.xs(zona, level='zona').reindex(P.index) > 0]
+        for g in pct.columns:
+            x, b = P[g].astype(float), B.loc[P.index, g].astype(float)
+            razao = (x / b).where(b > 0)
+            for lab in P.index:
+                enr.append({'cenario': cenario, 'label': lab, 'zona': zona, 'grupo': g, 'pct_zona': x[lab],
+                            'pct_B': b[lab], 'razao_enriquecimento': razao[lab]})
+            dif = (x - b).to_numpy()
+            n_ef = int(np.sum(dif != 0))
+            try:
+                p = float(stats.wilcoxon(x, b, zero_method='wilcox').pvalue) if n_ef > 0 else np.nan
+            except ValueError:
+                p = np.nan
+            ic_r = bootstrap_ic_mediana(razao)
+            ic_z = bootstrap_ic_mediana(x)
+            linhas.append({'cenario': cenario, 'grupo': g, 'zona': zona, 'n_municipios': len(P),
+                           'n_razao_definida': int(razao.notna().sum()), 'n_efetivo_wilcoxon': n_ef,
+                           'mediana_pct_zona': float(np.median(x)) if len(x) else np.nan,
+                           'ic95_pct_zona_inf': ic_z[0], 'ic95_pct_zona_sup': ic_z[1],
+                           'mediana_pct_B': float(np.median(b)) if len(b) else np.nan,
+                           'mediana_razao': float(np.nanmedian(razao)) if razao.notna().any() else np.nan,
+                           'ic95_razao_inf': ic_r[0], 'ic95_razao_sup': ic_r[1], 'p_wilcoxon': p})
+    res = pd.DataFrame(linhas)
+    res['p_fdr_bh'] = fdr_bh(res['p_wilcoxon'])
+    return res, pd.DataFrame(enr)
+
+def selecionar(tz, cenario, versao_pit='original'):
+    return tz[(tz['cenario'] == cenario) & ((tz['label'] != 'Pitangueiras') | (tz['versao_dnbr'] == versao_pit))
+              & ((tz['label'] == 'Pitangueiras') | (tz['versao_dnbr'] == 'original'))]
+
+RES, ENR = [], []
+for cen in CENARIOS:
+    r, e = resumo_enriquecimento(selecionar(TZ, cen), cen)
+    RES.append(r); ENR.append(e)
+RESUMO = pd.concat(RES, ignore_index=True)
+RESUMO.to_csv(OUT / 'resumo_enriquecimento.csv', index=False)
+pd.concat(ENR, ignore_index=True).to_csv(SUB['05_zonas'] / 'enriquecimento_por_municipio.csv', index=False)
+print(RESUMO[RESUMO['cenario'] == 'principal'].round(3).to_string(index=False))
+
+# %% [markdown]
+# ### 5.3 IoU dNBR × MapBiomas dentro e fora de Cana
+# Por município e cenário (mesma definição de Z1–Z3): IoU = |Z1| / |Z1 ∪ Z2 ∪ Z3| restrito aos pixels de Cana
+# (ou fora de Cana) na Cobertura do cenário. Resumo: medianas e Wilcoxon pareado (dentro × fora) com n efetivo.
+
+# %%
+TI_sel = TI[(TI['label'] != 'Pitangueiras') | (TI['versao_dnbr'] == 'original')]
+linhas = []
+for cen in CENARIOS:
+    w = TI_sel[TI_sel['cenario'] == cen].pivot_table(index='label', columns='recorte', values='iou_dnbr_x_mb')
+    w = w.dropna()
+    dif = (w['dentro_cana'] - w['fora_cana']).to_numpy() if len(w) else np.array([])
+    n_ef = int(np.sum(dif != 0))
+    p = float(stats.wilcoxon(w['dentro_cana'], w['fora_cana'], zero_method='wilcox').pvalue) if n_ef > 0 else np.nan
+    linhas.append({'cenario': cen, 'n_municipios_com_os_dois': len(w), 'n_efetivo_wilcoxon': n_ef,
+                   'mediana_iou_dentro_cana': float(w['dentro_cana'].median()) if len(w) else np.nan,
+                   'mediana_iou_fora_cana': float(w['fora_cana'].median()) if len(w) else np.nan,
+                   'p_wilcoxon': p})
+RES_CANA = pd.DataFrame(linhas)
+RES_CANA.to_csv(SUB['05_zonas'] / 'resumo_iou_dentro_fora_cana.csv', index=False)
+print(RES_CANA.round(4).to_string(index=False))
+
+# %% [markdown]
+# ### 5.4 D7: Pitangueiras com o dNBR antigo (recortado) × dNBR padrão
+# Diferença de área e de % por zona e grupo entre as duas versões, e o efeito de trocar a versão no resumo geral.
+
+# %%
+pit = TZ[TZ['label'] == 'Pitangueiras']
+if set(pit['versao_dnbr']) >= {'original', 'padrao'}:
+    comp = (pit.dropna(subset=['grupo']).groupby(['cenario', 'zona', 'grupo', 'versao_dnbr'])
+            .agg(area_km2=('area_km2', 'sum'), area_zona_km2=('area_zona_km2', 'first')).unstack('versao_dnbr'))
+    comp.columns = [f'{a}__{b}' for a, b in comp.columns]
+    comp['pct__original'] = 100 * comp['area_km2__original'] / comp['area_zona_km2__original']
+    comp['pct__padrao'] = 100 * comp['area_km2__padrao'] / comp['area_zona_km2__padrao']
+    comp['dif_pct_pp'] = comp['pct__padrao'] - comp['pct__original']
+    comp.reset_index().to_csv(SUB['05_zonas'] / 'd7_pitangueiras_original_vs_padrao.csv', index=False)
+    r_p, _ = resumo_enriquecimento(selecionar(TZ, 'principal', 'padrao'), 'principal_pitangueiras_padrao')
+    r_p.to_csv(SUB['05_zonas'] / 'd7_resumo_enriquecimento_pitangueiras_padrao.csv', index=False)
+    D7_EFEITO = r_p.merge(RESUMO[RESUMO['cenario'] == 'principal'], on=['grupo', 'zona'], suffixes=('_padrao', '_original'))
+    D7_EFEITO['dif_mediana_razao'] = D7_EFEITO['mediana_razao_padrao'] - D7_EFEITO['mediana_razao_original']
+    print('[D7] maior |mudança| na mediana da razão ao trocar a versão de Pitangueiras:',
+          round(float(D7_EFEITO['dif_mediana_razao'].abs().max()), 4))
+else:
+    registrar_exclusao('D7', 'Pitangueiras', 'versão padrão do dNBR não disponível — comparação não feita')
+
+# %% [markdown]
+# ## 6. Validação visual (rodada 1) × Cobertura 2024 (com a marcação D8)
+# - Conjunto **inicial**: `eixo3_classificacao_visual_92pontos.csv` (18 municípios). **Complementar**:
+#   `eixo3_classificacao_visual_ANTIGA_98pontos_reclassificada.csv` (decisão do pesquisador).
+# - Coordenadas: `pontos_amostrados_expansao_15.csv`, `pontos_amostrados_areiopolis_ibitinga.csv`,
+#   `pontos_amostrados_pontes_gestal.csv` (junção por município + ponto).
+# - Classe de Cobertura 2024 no ponto: amostrada no próprio asset (30 m, projeção nativa).
+# - Teste: qui-quadrado se nenhuma esperada < 1 e no máximo 20% < 5 (regra de Cochran); senão teste de Monte Carlo
+#   da estatística qui-quadrado (10.000 permutações dos rótulos, semente fixa), substituto do exato de Fisher
+#   para tabelas maiores que 2×2 (o SciPy só tem Fisher 2×2).
+# - **D8**: verifica no código do `08_00` se a amostragem usou algum limiar de dNBR.
+
+# %%
+cam_08_00 = achar('08_00Analise_Imagens_IdPadroes_CORRIGIDO.ipynb', obrigatorio=False)
+limiares_08_00 = []
+if cam_08_00:
+    for _, src, _ in _blocos_codigo(cam_08_00):
+        limiares_08_00 += re.findall(r'dnbr\w*\s*(?:>=|>)\s*(0?\.\d+)', src, flags=re.I)
+D8_STATUS = ('LIMIAR DIVERGENTE: a amostragem dos pontos da rodada 1 (08_00) não usa limiar de dNBR — os pontos '
+             'foram sorteados na "área extra" = polígono do cluster − MapBiomas Fogo (o próprio código diz que usa '
+             'o raster MapBiomas, não o dNBR). Polígono do cluster nessa amostragem: GeoJSON de evento (buffer de '
+             '500 m) quando existia, senão buffer de eps sobre os focos.') if not limiares_08_00 else (
+             f'Limiares de dNBR encontrados no 08_00: {sorted(set(limiares_08_00))} — '
+             + ('igual a 0,27.' if set(limiares_08_00) == {'0.27'} else 'LIMIAR DIVERGENTE de 0,27.'))
+registrar_decisao('D8', D8_STATUS)
+print('[D8]', D8_STATUS)
+
+coords = pd.concat([ler_csv(achar(n)) for n in ['pontos_amostrados_expansao_15.csv',
+                                                'pontos_amostrados_areiopolis_ibitinga.csv',
+                                                'pontos_amostrados_pontes_gestal.csv']], ignore_index=True)
+_dup = coords.duplicated(['municipio', 'ponto_id'], keep='first')
+if _dup.any():
+    registrar_decisao('etapa6_coord_duplicadas', f'{int(_dup.sum())} coordenadas repetidas (município+ponto): fica a primeira.')
+coords = coords[~_dup]
+
+ARQ_PTS = SUB['06_validacao_visual'] / 'pontos_com_cobertura_2024.csv'
+if not ARQ_PTS.exists() or 'etapa6' in FORCAR:
+    rots = pd.concat([ler_csv(achar('eixo3_classificacao_visual_92pontos.csv')).assign(conjunto='inicial_92'),
+                      ler_csv(achar('eixo3_classificacao_visual_ANTIGA_98pontos_reclassificada.csv'))
+                      .assign(conjunto='complementar_98_reclassificada')], ignore_index=True)
+    pts = rots.merge(coords[['municipio', 'ponto_id', 'lat', 'lon']], on=['municipio', 'ponto_id'], how='left')
+    for _, r in pts[pts['lat'].isna()].iterrows():
+        registrar_exclusao('etapa6_validacao_visual', f'{r["conjunto"]}:{r["municipio"]}:{r["ponto_id"]}', 'sem coordenada')
+    ok = pts.dropna(subset=['lat', 'lon']).reset_index(drop=True)
+    fc = ee.FeatureCollection([ee.Feature(ee.Geometry.Point([float(r.lon), float(r.lat)]), {'k': int(i)})
+                               for i, r in ok.iterrows()])
+    img24 = IMG_COB_ASSET.select(BANDA_COB[2024]).unmask(0)
+    amostras = img24.sampleRegions(collection=fc, properties=['k'], scale=30,
+                                   projection=IMG_COB_ASSET.select(BANDA_COB[2024]).projection()).getInfo()
+    cls = {f['properties']['k']: int(f['properties'][BANDA_COB[2024]]) for f in amostras['features']}
+    ok['classe_codigo_2024'] = ok.index.map(cls)
+    ok['classe_nome'] = ok['classe_codigo_2024'].map(COD2NOME)
+    ok['grupo'] = ok['classe_codigo_2024'].map(COD2GRUPO)
+    ok['marcacao_d8'] = D8_STATUS.split(':')[0]
+    ok.to_csv(ARQ_PTS, index=False)
+PTS = pd.read_csv(ARQ_PTS)
+
+def testar_contingencia(tab, semente=SEMENTE):
+    tab = tab.loc[tab.sum(axis=1) > 0, tab.sum(axis=0) > 0]
+    if tab.shape[0] < 2 or tab.shape[1] < 2:
+        return {'teste': 'não aplicável (tabela degenerada)', 'n': int(tab.values.sum())}
+    chi2, p, gl, esp = stats.chi2_contingency(tab.values, correction=False)
+    cochran_ok = (esp >= 1).all() and (esp < 5).mean() <= 0.2
+    if cochran_ok:
+        return {'teste': 'qui-quadrado de Pearson', 'estatistica': chi2, 'gl': int(gl), 'p': p,
+                'n': int(tab.values.sum()), 'pct_esperadas_menor_5': float((esp < 5).mean() * 100)}
+    linhas_rot = np.repeat(np.arange(tab.shape[0]), tab.sum(axis=1).values)
+    colunas = np.concatenate([np.repeat(np.arange(tab.shape[1]), tab.iloc[i].values) for i in range(tab.shape[0])])
+    rng = np.random.default_rng(semente)
+    def _chi(lr, cc):
+        t = np.zeros(tab.shape); np.add.at(t, (lr, cc), 1)
+        return ((t - esp) ** 2 / esp).sum()
+    obs = _chi(linhas_rot, colunas)
+    maiores = sum(_chi(rng.permutation(linhas_rot), colunas) >= obs - 1e-12 for _ in range(N_MONTE_CARLO_QUI2))
+    return {'teste': f'Monte Carlo da estatística qui-quadrado ({N_MONTE_CARLO_QUI2} permutações; Cochran não atendido)',
+            'estatistica': obs, 'gl': int(gl), 'p': (maiores + 1) / (N_MONTE_CARLO_QUI2 + 1),
+            'n': int(tab.values.sum()), 'pct_esperadas_menor_5': float((esp < 5).mean() * 100)}
+
+CONT, TESTES = [], {}
+for conj, sub in PTS.groupby('conjunto'):
+    tab = pd.crosstab(sub['classe'], sub['grupo'])
+    TESTES[conj] = testar_contingencia(tab)
+    longo = tab.stack().rename('n').reset_index()
+    longo['pct_na_linha'] = 100 * longo['n'] / longo.groupby('classe')['n'].transform('sum')
+    longo.insert(0, 'conjunto', conj)
+    longo['marcacao_d8'] = D8_STATUS.split(':')[0]
+    CONT.append(longo)
+pd.concat(CONT, ignore_index=True).rename(columns={'classe': 'rotulo_visual'}).to_csv(
+    OUT / 'contingencia_validacao_visual.csv', index=False)
+(SUB['06_validacao_visual'] / 'testes_contingencia.json').write_text(
+    json.dumps(TESTES, indent=2, ensure_ascii=False, default=float), encoding='utf-8')
+print(json.dumps(TESTES, indent=2, ensure_ascii=False, default=float))
+
+# %% [markdown]
+# ## 7. Checagens (Etapa 5 do pedido original)
+# 1. Soma das áreas por classe = área da zona (tolerância < 0,5%).
+# 2. Pixels sem classe (0/no-data) por zona; dNBR inválido e MapBiomas sem dado dentro do município.
+# 3. Reprodução das áreas da Tarefa 3 (dNBR ≥ 0,27 e MapBiomas agosto, raster inteiro, área nominal) e efeito do
+#    recorte municipal (relevante em Pitangueiras).
+# 4. Datas D5 confirmadas, reprodução D6, validação D4 e lista de exclusões por etapa.
+
+# %%
+CHK = {}
+s = TZ[TZ['area_zona_km2'] > 0].groupby(['label', 'versao_dnbr', 'cenario', 'zona']).agg(
+    soma=('area_km2', 'sum'), zona=('area_zona_km2', 'first'))
+s['dif_rel'] = (s['soma'] - s['zona']).abs() / s['zona']
+CHK['soma_classes_max_dif_rel_pct'] = float(100 * s['dif_rel'].max())
+CHK['soma_classes_ok'] = bool((s['dif_rel'] < 0.005).all())
+s.reset_index().to_csv(SUB['07_checagens'] / 'soma_classes_vs_area_zona.csv', index=False)
+
+sem = TZ[TZ['classe_codigo'] == 0].groupby(['cenario', 'zona'])[['n_pixels', 'area_km2']].sum().reset_index()
+sem.to_csv(SUB['07_checagens'] / 'pixels_sem_classe_por_zona.csv', index=False)
+CHK['area_sem_classe_km2_principal'] = float(sem.loc[sem['cenario'] == 'principal', 'area_km2'].sum())
+
+rep = TM[TM['versao_dnbr'] == 'original'].merge(MUN[['label', 'area_dnbr_km2', 'area_mapbiomas_km2']], on='label')
+rep['dif_dnbr_km2'] = rep['area_dnbr027_raster_inteiro_nominal_km2'] - rep['area_dnbr_km2']
+rep['dif_mb_km2'] = rep['area_mb_agosto_raster_inteiro_nominal_km2'] - rep['area_mapbiomas_km2']
+rep['efeito_recorte_dnbr_km2'] = rep['area_dnbr027_no_municipio_km2'] - rep['area_dnbr027_raster_inteiro_nominal_km2']
+rep.to_csv(SUB['07_checagens'] / 'reproducao_areas_tarefa3_e_recorte.csv', index=False)
+CHK['n_dnbr_reproduz_tarefa3_0_01km2'] = int((rep['dif_dnbr_km2'].abs() <= 0.01).sum())
+CHK['n_mb_reproduz_tarefa3_0_01km2'] = int((rep['dif_mb_km2'].abs() <= 0.01).sum())
+CHK['n_municipios_checados'] = len(rep)
+_p = rep[rep['label'] == 'Pitangueiras']
+if len(_p):
+    CHK['pitangueiras_dnbr027_raster_inteiro_km2'] = float(_p['area_dnbr027_raster_inteiro_nominal_km2'].iloc[0])
+    CHK['pitangueiras_dnbr027_recortado_km2'] = float(_p['area_dnbr027_no_municipio_km2'].iloc[0])
+CHK['px_dnbr_invalido_no_municipio_total'] = int(TM['px_dnbr_invalido_no_municipio'].sum())
+CHK['px_mb_agosto_nan_lido_como_nao_queimado_total'] = int(TM['px_mb_agosto_nan_no_municipio_lido_como_nao_queimado'].sum())
+if 'datas_confirmadas' in DATAS:
+    CHK['d5_datas_confirmadas'] = f'{int(DATAS["datas_confirmadas"].sum())}/{len(DATAS)}'
+CHK['exclusoes'] = pd.read_csv(ARQ_EXCL).to_dict('records') if ARQ_EXCL.exists() else []
+(SUB['07_checagens'] / 'checagens_resumo.json').write_text(json.dumps(CHK, indent=2, ensure_ascii=False, default=str),
+                                                           encoding='utf-8')
+print(json.dumps({k: v for k, v in CHK.items() if k != 'exclusoes'}, indent=2, ensure_ascii=False, default=str))
+print(f'exclusões registradas: {len(CHK["exclusoes"])}')
+
+# %% [markdown]
+# ## 8. Figuras (PNG, 300 dpi, fonte Inter, texto em preto)
+# Paleta categorical validada (ordem fixa de 8 matizes, checagem de daltonismo aprovada); o 9º grupo
+# (Mosaico de usos) e "Sem classe" ficam em cinzas neutros. Toda identidade de cor tem rótulo/legenda.
+# - **F1** barras 100% empilhadas: composição agregada (soma das áreas dos municípios) de Z1, Z2, Z3 e B.
+# - **F2** razão de enriquecimento (mediana entre municípios) por grupo, com IC 95%, um painel por zona.
+# - **F3** mapa-exemplo de Pitangueiras: Z1/Z2/Z3 sobre a Cobertura 2024 (dNBR original recortado, meses D5).
+
+# %%
+import matplotlib.pyplot as plt
+import matplotlib.ticker
+from matplotlib import font_manager
+from matplotlib.patches import Patch
+from matplotlib.colors import to_rgb
+
+CORES_GRUPO = {'Água': '#257de0', 'Cana-de-açúcar': '#f47230', 'Silvicultura': '#00b894', 'Pastagem': '#f2a600',
+               'Outras lavouras temporárias': '#ee7fac', 'Vegetação nativa': '#008a17', 'Lavouras perenes': '#6a4ce2',
+               'Área não vegetada/urbana': '#ec4647', 'Mosaico de usos': '#9a9a9a', 'Sem classe': '#d9d9d9'}
+TINTA, GRADE_COR, EIXO_COR = '#000000', '#e7e7e7', '#c2c2c2'
+
+def configurar_fonte_inter():
+    destino = SUB['08_figuras'] / '_fonte' / 'Inter.ttf'
+    destino.parent.mkdir(exist_ok=True)
+    if not destino.exists():
+        import urllib.request
+        try:
+            urllib.request.urlretrieve('https://github.com/google/fonts/raw/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf',
+                                       destino)
+        except Exception as e:
+            print('[fonte] não consegui baixar a Inter:', e)
+    if destino.exists():
+        font_manager.fontManager.addfont(str(destino))
+        nome = font_manager.FontProperties(fname=str(destino)).get_name()
+        plt.rcParams['font.family'] = nome
+        return nome
+    registrar_decisao('fonte', 'Inter indisponível no ambiente; figuras geradas com DejaVu Sans (ver Limitações).')
+    return 'DejaVu Sans'
+
+FONTE = configurar_fonte_inter()
+plt.rcParams.update({'text.color': TINTA, 'axes.labelcolor': TINTA, 'xtick.color': TINTA, 'ytick.color': TINTA,
+                     'axes.edgecolor': EIXO_COR, 'axes.titlecolor': TINTA, 'savefig.dpi': 300, 'figure.dpi': 110,
+                     'axes.spines.top': False, 'axes.spines.right': False, 'font.size': 9})
+
+def _cor_texto(hexcor):
+    return TINTA
+
+# ---- F1 ----
+sel = selecionar(TZ, 'principal').dropna(subset=['grupo'])
+agg = sel[sel['zona'].isin(['Z1', 'Z2', 'Z3', 'B'])].groupby(['zona', 'grupo'])['area_km2'].sum().unstack(fill_value=0)
+agg = agg.reindex(index=['Z1', 'Z2', 'Z3', 'B'], columns=[g for g in ORDEM_GRUPOS if g in agg.columns], fill_value=0)
+comp = agg.div(agg.sum(axis=1), axis=0) * 100
+comp.to_csv(SUB['08_figuras'] / 'F1_dados_composicao_agregada.csv')
+rot_z = {'Z1': 'Z1 · dNBR ∩ MapBiomas', 'Z2': 'Z2 · só dNBR', 'Z3': 'Z3 · só MapBiomas', 'B': 'B · município inteiro'}
+fig, ax = plt.subplots(figsize=(7.5, 3.6))
+for i, z in enumerate(comp.index[::-1]):
+    esq = 0
+    for g in comp.columns:
+        v = comp.loc[z, g]
+        if v <= 0:
+            continue
+        ax.barh(i, v, left=esq, color=CORES_GRUPO[g], edgecolor='white', linewidth=1.2, height=0.62)
+        if v >= 4:
+            ax.text(esq + v / 2, i, f'{v:.0f}%', ha='center', va='center', fontsize=7.5, color=TINTA)
+        esq += v
+ax.set_yticks(range(len(comp)), [rot_z[z] for z in comp.index[::-1]])
+ax.set_xlim(0, 100); ax.set_xlabel('% da área da zona')
+ax.xaxis.grid(True, color=GRADE_COR, linewidth=0.6); ax.set_axisbelow(True)
+n_m = sel['label'].nunique()
+ax.set_title(f'Composição da Cobertura 2024 por zona de concordância (agregado de {n_m} municípios)', loc='left',
+             fontsize=10, fontweight='bold')
+ax.legend(handles=[Patch(color=CORES_GRUPO[g], label=g) for g in comp.columns], ncol=4, fontsize=7, frameon=False,
+          loc='upper center', bbox_to_anchor=(0.45, -0.2))
+fig.tight_layout()
+fig.savefig(SUB['08_figuras'] / 'F1_composicao_zonas_barras_100.png', dpi=300, bbox_inches='tight')
+plt.close(fig)
+
+# ---- F2 ----
+pr = RESUMO[(RESUMO['cenario'] == 'principal') & RESUMO['zona'].isin(['Z1', 'Z2', 'Z3', 'Z4'])
+            & (RESUMO['grupo'] != 'Sem classe')]
+zonas_f2 = [z for z in ['Z1', 'Z2', 'Z3', 'Z4'] if z in set(pr['zona'])]
+grupos_f2 = [g for g in ORDEM_GRUPOS if g in set(pr['grupo'])]
+fig, axs = plt.subplots(1, len(zonas_f2), figsize=(2.3 * len(zonas_f2) + 1.6, 3.8), sharey=True)
+axs = np.atleast_1d(axs)
+for ax, z in zip(axs, zonas_f2):
+    d = pr[pr['zona'] == z].set_index('grupo').reindex(grupos_f2)
+    y = np.arange(len(grupos_f2))[::-1]
+    okm = d['mediana_razao'].notna() & (d['mediana_razao'] > 0)
+    lo = (d['mediana_razao'] - d['ic95_razao_inf']).clip(lower=0)
+    hi = (d['ic95_razao_sup'] - d['mediana_razao']).clip(lower=0)
+    ax.errorbar(d.loc[okm, 'mediana_razao'], y[okm.values], xerr=[lo[okm], hi[okm]], fmt='o', ms=4.5,
+                color='#191919', ecolor='#191919', elinewidth=1, capsize=2)
+    ax.axvline(1, color=EIXO_COR, linewidth=1, zorder=0)
+    ax.set_xscale('log')
+    ax.xaxis.set_major_locator(matplotlib.ticker.FixedLocator([0.25, 0.5, 1, 2, 4, 8]))
+    ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f'{v:g}'.replace('.', ',')))
+    ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.set_title(f'{z}  (n = {int(d["n_municipios"].max()) if d["n_municipios"].notna().any() else 0})',
+                 fontsize=9, loc='left')
+    ax.xaxis.grid(True, which='major', color=GRADE_COR, linewidth=0.6); ax.set_axisbelow(True)
+axs[0].set_yticks(np.arange(len(grupos_f2))[::-1], grupos_f2)
+fig.supxlabel('Razão de enriquecimento (% na zona ÷ % no município), escala log; linha = 1', fontsize=8)
+fig.suptitle('Enriquecimento por grupo de Cobertura: mediana entre municípios e IC 95% (bootstrap)',
+             x=0.01, ha='left', fontsize=10, fontweight='bold')
+fig.tight_layout()
+fig.savefig(SUB['08_figuras'] / 'F2_enriquecimento_ic95.png', dpi=300, bbox_inches='tight')
+plt.close(fig)
+
+# ---- F3 ----
+def mapa_pitangueiras(versao='original'):
+    dn, val, perfil = ler_dnbr(caminho_dnbr('Pitangueiras', versao))
+    mun = mascara_poligono(geom_mun('Pitangueiras'), perfil)
+    with rasterio.open(arq_cob('Pitangueiras', versao)) as s:
+        cv = s.read(2)
+    with rasterio.open(arq_fogo('Pitangueiras', versao)) as s:
+        mb = np.isin(s.read(1), MESES_D5['Pitangueiras'])
+    d = (dn >= LIMIAR_DNBR) & val
+    dom = mun & val
+    rgb = np.ones(cv.shape + (3,))
+    for cod, g in COD2GRUPO.items():
+        if isinstance(g, str) and g in CORES_GRUPO:
+            c = np.array(to_rgb(CORES_GRUPO[g]))
+            rgb[(cv == cod) & mun] = 0.45 * c + 0.55        # tom claro da cor do grupo (fundo)
+    cores_z = {'Z1 · dNBR ∩ MapBiomas': '#000000', 'Z2 · só dNBR': '#0f4a96', 'Z3 · só MapBiomas': '#a8201a'}
+    for (nome, cor), m in zip(cores_z.items(), [d & mb & dom, d & ~mb & dom, ~d & mb & dom]):
+        rgb[m] = to_rgb(cor)
+    rgb[~mun] = 1.0
+    linhas, colunas = np.where(mun)
+    r0, r1, c0, c1 = linhas.min(), linhas.max() + 1, colunas.min(), colunas.max() + 1
+    t = perfil['transform']
+    ext = [(t.c + c0 * t.a) / 1000, (t.c + c1 * t.a) / 1000, (t.f + r1 * t.e) / 1000, (t.f + r0 * t.e) / 1000]
+    fig, ax = plt.subplots(figsize=(7.5, 6.2))
+    ax.imshow(rgb[r0:r1, c0:c1], extent=ext, interpolation='nearest')
+    contorno = gpd.GeoSeries([geom_mun('Pitangueiras')], crs='EPSG:4326').to_crs(perfil['crs']).boundary
+    for geom in getattr(contorno.iloc[0], 'geoms', [contorno.iloc[0]]):
+        x, y = geom.xy
+        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color='#191919', linewidth=0.8)
+    ax.set_xlabel(f'E (km, {perfil["crs"].to_string()})'); ax.set_ylabel('N (km)')
+    grupos_presentes = [g for g in ORDEM_GRUPOS if g in {COD2GRUPO.get(int(c)) for c in np.unique(cv[mun])}]
+    leg1 = ax.legend(handles=[Patch(color=c, label=n) for n, c in cores_z.items()], title='Zonas', fontsize=7,
+                     title_fontsize=8, frameon=False, loc='upper left', bbox_to_anchor=(1.01, 1))
+    ax.add_artist(leg1)
+    ax.legend(handles=[Patch(color=0.45 * np.array(to_rgb(CORES_GRUPO[g])) + 0.55, label=g) for g in grupos_presentes],
+              title='Cobertura 2024', fontsize=7, title_fontsize=8, frameon=False, loc='upper left',
+              bbox_to_anchor=(1.01, 0.62))
+    ax.set_title(f'Pitangueiras: zonas de concordância sobre a Cobertura 2024 (dNBR {versao}, '
+                 f'MapBiomas meses {MESES_D5["Pitangueiras"]})', loc='left', fontsize=9.5, fontweight='bold')
+    fig.tight_layout()
+    fig.savefig(SUB['08_figuras'] / f'F3_mapa_pitangueiras_{versao}.png', dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+mapa_pitangueiras('original')
+if caminho_dnbr('Pitangueiras', 'padrao') and arq_cob('Pitangueiras', 'padrao').exists():
+    mapa_pitangueiras('padrao')
+print('[8] figuras em', SUB['08_figuras'])
+
+# %% [markdown]
+# ## 9. RELATORIO.md (gerado a partir das saídas em disco)
+# Seções: Etapa 0 (achados da auditoria), Decisões, Resultados (só números e descrição, sem interpretação causal),
+# Checagens, Limitações e lista de arquivos gerados.
+
+# %%
+def md_tabela(df, casas=3):
+    df = df.copy()
+    for c in df.columns:
+        if pd.api.types.is_float_dtype(df[c]):
+            df[c] = df[c].map(lambda v: '' if pd.isna(v) else f'{v:.{casas}f}'.replace('.', ','))
+    cab = '| ' + ' | '.join(map(str, df.columns)) + ' |\n|' + '---|' * len(df.columns) + '\n'
+    return cab + '\n'.join('| ' + ' | '.join(map(str, r)) + ' |' for r in df.astype(str).values) + '\n'
+
+DEC_DIN = json.loads(ARQ_DEC.read_text(encoding='utf-8')) if ARQ_DEC.exists() else {}
+D6T = pd.read_csv(ARQ_D6)
+VD4 = pd.read_csv(ARQ_VAL_D4)
+CRITR = pd.read_csv(ARQ_CRIT)
+CONTR = pd.read_csv(OUT / 'contingencia_validacao_visual.csv')
+sens = S_RECALL.groupby('buffer_km')[['recall_pct', 'iou']].median().reset_index()
+
+R = []
+R.append('# Estratificação da concordância dNBR × MapBiomas Fogo pela Cobertura (Col. 10.1)\n')
+R.append(f'Gerado automaticamente em {dt.datetime.now():%d/%m/%Y %H:%M} pelo notebook `estratificacao_cobertura.ipynb`. '
+         f'Versões: `00_config/versoes.json`. Insumos (caminho e data de cada arquivo usado): `00_config/insumos_usados.csv`.\n')
+R.append('## Etapa 0 — achados da auditoria\n')
+R.append('Relatório completo: `ETAPA0_AUDITORIA.md` (repositório). Resumo:\n'
+         '- **Limiar dNBR da Tabela Final = 0,27.** Área dNBR bate 63/63 com `tarefa3_*_limiar027` + `_fase4_rodada6`; '
+         'conferido também pixel a pixel em Trabiju (10,770 km²).\n'
+         '- **Recall** = |MapBiomas ∩ polígono do cluster| / |MapBiomas| (52/52). IoU, CompMB e Área ST-DBSCAN '
+         'vêm da mesma Tarefa 3 (52/52).\n'
+         '- **p-valor da Tabela** = permutação do IoU **cluster × dNBR** (999 permutações, grade de 100 m), não do IoU '
+         'cluster × MapBiomas exibido ao lado. Motivou o D4.\n'
+         '- Janelas: MapBiomas e clusters em agosto/2024; dNBR = julho × setembro/2024. Os 11 negativos tinham 3 '
+         'rotulagens diferentes (unificadas pelo D3).\n'
+         '- MapBiomas Fogo Col. 4 agosto/2024 (rasters binários por município, reamostrados para a grade do dNBR). '
+         'Cobertura 10.1: o projeto só tinha a estatística tabular. dNBR em 20 m. Pitangueiras: raster antigo, maior '
+         'que o município.\n')
+R.append('## Decisões\n')
+R.append('**Aprovadas pelo pesquisador:**\n'
+         '- **D1** Limiar oficial dNBR = 0,27, limite inferior da classe de severidade moderada-baixa (Key & Benson, '
+         '2006). O 0,10 não é usado em nada; por isso não há sensibilidade com 0,10.\n'
+         '- **D2** Grade = 20 m nativa de cada dNBR; tudo é reamostrado para a grade/transform de cada raster dNBR '
+         '(vizinho mais próximo para categóricos).\n'
+         f'- **D3** Rótulo único dos 11 negativos: "{ROTULO_NEGATIVO}".\n'
+         '- **D4** Novo teste de permutação para IoU cluster × MapBiomas Fogo (agosto/2024) com a função original '
+         '(extraída do 08_05 sem alteração de lógica, nº de permutações ou semente); critério recalculado: Positivo = '
+         'Recall_MB ≥ 50% ou p_MB < 0,05, em tabela nova, lado a lado com o antigo.\n'
+         '- **D5** Z1–Z3: principal = meses do MapBiomas Fogo entre as datas reais das imagens pré e pós de cada '
+         'município; agosto isolado = sensibilidade. Z4 usa agosto.\n'
+         '- **D6** Polígono do cluster = buffer de 3 km sobre os focos (dissolvido), reproduzindo a Área ST-DBSCAN '
+         'nos 52 com erro ≤ 1% antes de qualquer análise; sensibilidade de Recall e IoU com 1, 2 e 3 km.\n'
+         '- **D7** Pitangueiras: dNBR no formato padrão (recortado, mesmos parâmetros e datas) como versão paralela.\n'
+         '- **D8** Validação visual da rodada 1: verificar o limiar de dNBR dos polígonos; se não for 0,27, marcar.\n'
+         '- Validação visual: conjunto inicial = 92 pontos (18 municípios); complementar = 98 pontos reclassificados.\n')
+R.append('**Tomadas na implementação:**\n'
+         '- CRS: a grade fica nativa (UTM SIRGAS 2000 de cada dNBR, D2), em vez de reprojetar tudo para ESRI:102033. '
+         'A área em km² é corrigida para área igual por um fator por município = área(ESRI:102033)/área(UTM) do '
+         'polígono municipal. Proporções não mudam.\n'
+         '- Cobertura e Fogo mensal baixados direto na grade de cada dNBR (`computePixels`, reamostragem padrão do '
+         'Earth Engine = vizinho mais próximo).\n'
+         '- D5: mês entra se tiver ao menos um dia em [última data pré, primeira data pós]. As datas vêm de uma réplica '
+         'da seleção de cenas do 08_11, conferida pela média do dNBR no município (tolerância 0,005).\n'
+         '- D7: no resumo geral, Pitangueiras entra com o dNBR antigo **recortado** no município (insumo da Tabela); '
+         'a versão padrão gera um resumo paralelo e uma tabela de diferenças.\n'
+         '- Domínio de Z1–Z3: município ∩ dNBR válido. B = município inteiro. No `MapBiomasFogo_bruto_*_ago2024.tif`, '
+         'NaN = não queimado (o raster só tem 0/1 numa pequena área; a Tarefa 3 conta só o valor 1).\n'
+         '- Estatística: entram só municípios com a zona não vazia. Razão de enriquecimento só onde % em B > 0. '
+         'IC 95% por percentis do bootstrap. Coluna extra de FDR (Benjamini–Hochberg) por cenário; o p bruto é o '
+         'principal.\n'
+         '- Grupos pela legenda oficial, por nome de classe. "Afloramento rochoso", "Apicum" e "Outras formações não '
+         'florestais" foram para Vegetação nativa (formações naturais não florestais). "Não observado" e código 0 = '
+         'Sem classe.\n'
+         '- Etapa 4: Monte Carlo da estatística qui-quadrado quando a regra de Cochran falha (o SciPy não tem exato de '
+         'Fisher r×c).\n')
+if DEC_DIN:
+    R.append('**Registradas durante a execução:**\n' + ''.join(f'- `{k}`: {v}\n' for k, v in DEC_DIN.items()))
+
+R.append('\n## Resultados\n')
+R.append(f'### Amostra\n- Municípios: {len(MUN)} (com agrupamento em agosto/2024: {int(MUN["tem_cluster"].sum())}; '
+         f'"{ROTULO_NEGATIVO}": {int((~MUN["tem_cluster"]).sum())}).\n'
+         f'- Municípios na tabela de zonas: {TZ["label"].nunique()}.\n')
+cols_dev = [c for c in D6T.columns if c.startswith('desvio_rel__')]
+R.append('### D6 — reprodução da Área ST-DBSCAN\n' + md_tabela(pd.DataFrame(
+    {'variante': [c.replace('desvio_rel__', '') for c in cols_dev],
+     'municipios_dentro_de_1pct': [int((D6T[c] <= TOL_AREA_D6).sum()) for c in cols_dev],
+     'pior_desvio_pct': [100 * D6T[c].max() for c in cols_dev]}), 2))
+R.append('### D6 — sensibilidade de Recall e IoU ao raio do buffer (mediana entre municípios)\n' + md_tabela(sens, 3))
+R.append(f'### D4 — permutação cluster × MapBiomas Fogo\n- Validação da função original (p cluster × dNBR): '
+         f'{int((VD4["dif"].abs() <= 1e-9).sum())}/{len(VD4)} idênticos; maior diferença {VD4["dif"].abs().max():.4f}.\n'
+         f'- Positivos: critério antigo {int(CRITR["positivo_criterio_antigo"].sum())}/63; critério recalculado '
+         f'{int(CRITR["positivo_criterio_recalculado"].sum())}/63; mudaram {int(CRITR["mudou"].sum())}.\n'
+         f'- p_MB < 0,05 em {int((CRITR["p_cluster_x_mapbiomas"] < 0.05).sum())} de '
+         f'{int(CRITR["p_cluster_x_mapbiomas"].notna().sum())} municípios com cluster.\n'
+         + (md_tabela(CRITR.loc[CRITR['mudou'], ['label', 'recall_mb_pct', 'p_cluster_x_dnbr_tabela',
+                                                'p_cluster_x_mapbiomas', 'positivo_criterio_antigo',
+                                                'positivo_criterio_recalculado']], 3) if CRITR['mudou'].any() else '')
+         + 'Tabela completa: `criterio_recalculado_lado_a_lado.csv`.\n')
+R.append('### Composição agregada (F1, cenário principal, % da área da zona)\n'
+         + md_tabela(comp.round(2).reset_index().rename(columns={'zona': 'zona'}), 2))
+pr_tab = RESUMO[(RESUMO['cenario'] == 'principal') & RESUMO['zona'].isin(['Z1', 'Z2', 'Z3', 'Z4'])][
+    ['zona', 'grupo', 'n_municipios', 'n_efetivo_wilcoxon', 'mediana_pct_zona', 'mediana_pct_B', 'mediana_razao',
+     'ic95_razao_inf', 'ic95_razao_sup', 'p_wilcoxon', 'p_fdr_bh']]
+R.append('### Enriquecimento por grupo e zona (cenário principal)\n' + md_tabela(pr_tab, 3)
+         + 'Cruzamentos Z4∩Z1/Z2/Z3 e os cenários de sensibilidade estão em `resumo_enriquecimento.csv`.\n')
+sens_cmp = RESUMO[RESUMO['zona'].isin(['Z1', 'Z2', 'Z3'])].pivot_table(index=['zona', 'grupo'], columns='cenario',
+                                                                       values='mediana_razao').reset_index()
+R.append('### Sensibilidade (mediana da razão de enriquecimento por cenário)\n' + md_tabela(sens_cmp, 3))
+R.append('### IoU dNBR × MapBiomas dentro e fora de Cana\n' + md_tabela(RES_CANA, 4))
+arq_d7 = SUB['05_zonas'] / 'd7_pitangueiras_original_vs_padrao.csv'
+if arq_d7.exists():
+    d7 = pd.read_csv(arq_d7)
+    d7p = d7[(d7['cenario'] == 'principal') & d7['zona'].isin(['B', 'Z1', 'Z2', 'Z3', 'Z4'])]
+    R.append('### D7 — Pitangueiras, dNBR antigo recortado × padrão (cenário principal)\n'
+             + md_tabela(d7p[['zona', 'grupo', 'area_zona_km2__original', 'area_zona_km2__padrao', 'pct__original',
+                              'pct__padrao', 'dif_pct_pp']], 2)
+             + f'Maior mudança na mediana da razão de enriquecimento do conjunto ao trocar a versão: '
+               f'{D7_EFEITO["dif_mediana_razao"].abs().max():.4f}.\n')
+R.append(f'### Validação visual × Cobertura 2024\n**Marcação D8:** {D8_STATUS}\n\n'
+         + md_tabela(CONTR[['conjunto', 'rotulo_visual', 'grupo', 'n', 'pct_na_linha']], 1)
+         + ''.join(f'- {k}: {v.get("teste")}; n = {v.get("n")}; p = {v.get("p", float("nan")):.4f}\n'
+                   for k, v in TESTES.items())
+         + 'Rótulos presentes nos arquivos: agricola, fogo_real, inconclusivo, nuvem (não existe "sem relevância").\n')
+
+R.append('\n## Checagens\n' + ''.join(f'- `{k}`: {v}\n' for k, v in CHK.items() if k != 'exclusoes'))
+R.append('\n**Municípios excluídos por etapa e motivo:**\n' + (md_tabela(pd.read_csv(ARQ_EXCL), 0) if ARQ_EXCL.exists()
+                                                             else 'Nenhum.\n'))
+R.append('\n## Limitações\n'
+         '- O código que gerou IoU/Recall/p na Tabela (08_05/08_04) não foi lido na auditoria (limite do conector); '
+         'os itens foram confirmados pelos dados. O D4 usa a função original lida em tempo de execução e validada '
+         'pela reprodução dos p antigos.\n'
+         '- O polígono de cluster é uma reconstrução (D6); a reprodução da área está na tabela D6. Recall/IoU '
+         'recalculados podem diferir da Tabela (desvios em `03_permutacao/sensibilidade_buffer_recall_iou.csv`).\n'
+         '- As datas do D5 vêm de uma réplica da seleção de cenas; onde a média do dNBR não confere '
+         '(`datas_confirmadas = False`), as datas são aproximadas. O dNBR é um composto de mediana: os meses '
+         'escolhidos delimitam, mas não datam, a mudança.\n'
+         '- Os 30 municípios originais tiveram o dNBR gerado por notebooks anteriores ao 08_11; a réplica supõe o '
+         'mesmo procedimento (conferido pela média).\n'
+         '- Cobertura 30 m reamostrada para 20 m (vizinho mais próximo) e Fogo mensal 30 m idem.\n'
+         '- Validação visual: as coordenadas vêm dos arquivos de pontos atuais; para o conjunto "ANTIGA reclassificada" '
+         'não há como confirmar que os pontos são os mesmos da amostragem antiga.\n'
+         '- Resultados descritivos por município (n ≤ 63); sem interpretação causal.\n')
+R.append('\n## Arquivos gerados\n' + ''.join(
+    f'- `{p.relative_to(OUT)}`\n' for p in sorted(OUT.rglob('*'))
+    if p.is_file() and '_marcadores' not in p.parts and '_fonte' not in p.parts
+    and not p.name.endswith('.parcial') and 'por_municipio' not in p.parts))
+R.append(f'- `05_zonas/por_municipio/` ({len(list((SUB["05_zonas"] / "por_municipio").glob("*")))} arquivos por município)\n')
+(OUT / 'RELATORIO.md').write_text('\n'.join(R), encoding='utf-8')
+print('RELATORIO.md gravado em', OUT / 'RELATORIO.md')
