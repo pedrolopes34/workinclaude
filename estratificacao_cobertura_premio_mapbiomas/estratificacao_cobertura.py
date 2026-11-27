@@ -19,12 +19,9 @@
 # - Rode de cima para baixo. **Cada etapa grava sua saída em disco** e, se o Colab cair, basta rodar de novo
 #   desde o início: as etapas já concluídas são puladas (marcadores em `_marcadores/`). Para refazer uma etapa,
 #   coloque o nome dela em `FORCAR` (seção 0.3).
-# - Antes da primeira execução, preencha na seção 0.3: `GEE_PROJECT`, `ASSET_COBERTURA_COL10_1` e
-#   `ASSET_FOGO_COL4_MENSAL`. **Não preencha de memória**: confira no catálogo oficial do MapBiomas.
-# - A etapa 3 (permutação D4) tem um passo de conferência manual de uma única vez (`CONFIRMO_MAPEAMENTO_D4`).
-#   Ele existe porque a função original de permutação é lida do notebook `08_05`, e o notebook precisa saber o
-#   que passar em cada argumento dela. O passo é **validado**: a função tem que reproduzir os p-valores antigos
-#   (cluster × dNBR) antes de ser usada com o MapBiomas.
+# - `GEE_PROJECT` e os asset IDs já vêm preenchidos (fontes citadas nas seções 0.2/0.3) e são conferidos na 4.1/4.5.
+# - A etapa 3 (permutação D4) lê a função original de permutação do notebook `08_05` e só a usa com o MapBiomas
+#   depois de ela reproduzir os p-valores antigos (cluster × dNBR). Não há passo manual.
 #
 # ## Estrutura
 # 0. Configuração · 1. Limites municipais · 2. Polígonos de cluster + checagem D6 · 3. Permutação cluster × MapBiomas (D4)
@@ -67,6 +64,33 @@ import scipy
 from scipy import stats
 import matplotlib
 warnings.filterwarnings('ignore', category=RuntimeWarning)
+
+# ---- Blindagem contra quedas do Drive montado (Errno 103 "connection abort", 5, 107, 110...) ----
+# Toda leitura/gravação de CSV, GeoPackage, texto e raster tenta de novo, com espera crescente, antes de desistir.
+# FileNotFoundError não é repetido (arquivo realmente ausente).
+import functools
+def com_retentativa(fn, tentativas=7):
+    @functools.wraps(fn)
+    def _w(*a, **k):
+        for i in range(tentativas):
+            try:
+                return fn(*a, **k)
+            except (FileNotFoundError, IsADirectoryError, PermissionError):
+                raise
+            except OSError as e:
+                if i == tentativas - 1:
+                    raise
+                espera = min(2 ** i, 60)
+                print(f'  [Drive] {type(e).__name__}: {e} — nova tentativa em {espera}s')
+                time.sleep(espera)
+    return _w
+
+pd.read_csv = com_retentativa(pd.read_csv)
+pd.DataFrame.to_csv = com_retentativa(pd.DataFrame.to_csv)
+gpd.read_file = com_retentativa(gpd.read_file)
+gpd.GeoDataFrame.to_file = com_retentativa(gpd.GeoDataFrame.to_file)
+Path.write_text = com_retentativa(Path.write_text)
+Path.read_text = com_retentativa(Path.read_text)
 
 VERSOES = {
     'data_execucao': dt.datetime.now().isoformat(timespec='seconds'),
@@ -234,28 +258,40 @@ else:
 print(f'[índice] {len(INDICE):,} arquivos no Drive (MyDrive + Computadores + Drives compartilhados)')
 print('         por área:', INDICE['caminho'].str.extract(r'/content/gdrive/([^/]+)')[0].value_counts().to_dict())
 
-_INSUMOS = {}
+_INSUMOS, _CACHE_ACHAR = {}, {}
+
+def gravar_insumos():
+    """Grava a lista de insumos usados (chamada ao fim de cada etapa, não a cada busca)."""
+    if _INSUMOS:
+        pd.DataFrame.from_dict(_INSUMOS, orient='index').rename_axis('padrao').to_csv(SUB['00_config'] / 'insumos_usados.csv')
+
 def achar(padrao, obrigatorio=True, todos=False):
-    """Procura no índice por nome (padrão fnmatch, sem diferenciar maiúsculas). Devolve o mais recente."""
-    m = INDICE[INDICE['nome'].str.lower().apply(lambda n: fnmatch.fnmatch(n, padrao.lower()))]
-    if m.empty:
-        if obrigatorio:
-            raise FileNotFoundError(f'Não achei "{padrao}" no Drive.')
-        return [] if todos else None
-    m = m.sort_values('mtime', ascending=False)
-    if todos:
-        return list(m['caminho'])
-    esc = m.iloc[0]
-    _INSUMOS[padrao] = {'caminho': esc['caminho'], 'mtime': dt.datetime.fromtimestamp(esc['mtime']).isoformat(),
-                        'bytes': int(esc['bytes']), 'n_copias': len(m)}
-    pd.DataFrame.from_dict(_INSUMOS, orient='index').rename_axis('padrao').to_csv(SUB['00_config'] / 'insumos_usados.csv')
-    return esc['caminho']
+    """Procura no índice por nome (padrão fnmatch, sem diferenciar maiúsculas). Devolve o mais recente.
+    Só consulta o índice em memória (nenhum acesso ao Drive); o resultado fica guardado."""
+    chave = (padrao.lower(), todos)
+    if chave not in _CACHE_ACHAR:
+        m = INDICE[INDICE['nome'].str.lower().apply(lambda n: fnmatch.fnmatch(n, padrao.lower()))]
+        m = m.sort_values('mtime', ascending=False)
+        if m.empty:
+            _CACHE_ACHAR[chave] = [] if todos else None
+        elif todos:
+            _CACHE_ACHAR[chave] = list(m['caminho'])
+        else:
+            esc = m.iloc[0]
+            _CACHE_ACHAR[chave] = esc['caminho']
+            _INSUMOS[padrao] = {'caminho': esc['caminho'], 'mtime': dt.datetime.fromtimestamp(esc['mtime']).isoformat(),
+                                'bytes': int(esc['bytes']), 'n_copias': len(m)}
+    res = _CACHE_ACHAR[chave]
+    if (res is None or res == []) and obrigatorio:
+        raise FileNotFoundError(f'Não achei "{padrao}" no Drive.')
+    return res
 
 # ---- marcadores de etapa (retomada após queda do Colab) ----
 def etapa_feita(nome):
     return (SUB['_marcadores'] / f'{nome}.ok').exists() and nome not in FORCAR
 
 def marcar_etapa(nome, info=''):
+    gravar_insumos()
     (SUB['_marcadores'] / f'{nome}.ok').write_text(f'{dt.datetime.now().isoformat()} {info}', encoding='utf-8')
 
 # ---- registro de exclusões e decisões dinâmicas ----
@@ -291,6 +327,7 @@ def ler_csv(caminho):
 #   nominal do pixel (decisão registrada: a grade fica nativa, só a área em km² é corrigida).
 
 # %%
+@com_retentativa
 def ler_dnbr(caminho):
     with rasterio.open(caminho) as src:
         a = src.read(1).astype('float32')
@@ -301,6 +338,7 @@ def ler_dnbr(caminho):
         valido &= (a != nd)
     return a, valido, perfil
 
+@com_retentativa
 def para_grade(caminho_ou_array, perfil_destino, src_transform=None, src_crs=None, nodata_dst=np.nan,
                dtype='float32'):
     """Reamostra para a grade do dNBR (vizinho mais próximo). Aceita caminho de raster ou array+transform+crs."""
@@ -323,14 +361,27 @@ def mascara_poligono(geom, perfil, crs_geom='EPSG:4326'):
     return rasterize([(mapping(g), 1)], out_shape=(perfil['height'], perfil['width']),
                      transform=perfil['transform'], fill=0, dtype='uint8', all_touched=False).astype(bool)
 
-def area_pixel_nominal_km2(perfil):
+def area_pixel_nominal_km2(perfil, geom_4326=None):
+    """Área nominal do pixel em km². Se a grade estiver em graus (CRS geográfico), converte pela razão de área
+    do polígono do município (área igual / área no CRS da grade), para não somar graus²."""
     t = perfil['transform']
-    return abs(t.a * t.e - t.b * t.d) / 1e6
+    a = abs(t.a * t.e - t.b * t.d)
+    crs = rasterio.crs.CRS.from_user_input(perfil['crs'])
+    if crs.is_geographic:
+        assert geom_4326 is not None, 'grade em graus: passe o polígono do município para converter a área'
+        return a * fator_area_igual(geom_4326, crs) / 1e6
+    return a / 1e6
+
+def crs_para_ee(crs):
+    """Código EPSG ('EPSG:31982') quando existe; senão o WKT, que o Earth Engine também aceita."""
+    crs = rasterio.crs.CRS.from_user_input(crs)
+    return f'EPSG:{crs.to_epsg()}' if crs.to_epsg() else crs.to_wkt()
 
 def fator_area_igual(geom_4326, crs_grade):
     s = gpd.GeoSeries([geom_4326], crs='EPSG:4326')
     return float(s.to_crs(CRS_AREA_IGUAL).area.iloc[0] / s.to_crs(crs_grade).area.iloc[0])
 
+@com_retentativa
 def salvar_tif(caminho, arr, perfil, dtype=None, nodata=None, descricoes=None):
     p = perfil.copy()
     arr = arr if arr.ndim == 3 else arr[None]
@@ -467,13 +518,22 @@ VARIANTES_D6 = [('EPSG:5880', 'sem_recorte'), ('UTM', 'sem_recorte'), (CRS_AREA_
                 ('EPSG:5880', 'municipio'), ('UTM', 'municipio'), (CRS_AREA_IGUAL, 'municipio'),
                 ('UTM', 'bbox_dnbr'), ('EPSG:5880', 'bbox_dnbr'), (CRS_AREA_IGUAL, 'bbox_dnbr')]
 
+_BBOX_DNBR = {}
+
+@com_retentativa
+def _ler_bbox_dnbr(cam):
+    with rasterio.open(cam) as r:
+        return r.bounds, r.crs
+
 def bbox_dnbr(label, crs_metrico):
-    """Retângulo do dNBR_bruto do município (extensão do raster), no CRS métrico pedido."""
+    """Retângulo do dNBR_bruto do município (extensão do raster), no CRS métrico pedido (lido uma vez só)."""
     cam = achar(f'dNBR_bruto_{label}_2024.tif', obrigatorio=False)
     if cam is None:
         return None
-    with rasterio.open(cam) as r:
-        return gpd.GeoSeries([shapely.geometry.box(*r.bounds)], crs=r.crs).to_crs(crs_metrico).iloc[0]
+    if label not in _BBOX_DNBR:
+        _BBOX_DNBR[label] = _ler_bbox_dnbr(cam)
+    bounds, crs = _BBOX_DNBR[label]
+    return gpd.GeoSeries([shapely.geometry.box(*bounds)], crs=crs).to_crs(crs_metrico).iloc[0]
 
 def poligono_cluster(focos, raio_m, crs_metrico, recortar, label):
     g = focos.to_crs(crs_metrico)
@@ -561,6 +621,11 @@ def caminho_dnbr(label, versao='original'):
 def caminho_mb_agosto(label):
     return achar(f'MapBiomasFogo_bruto_{label}_ago2024.tif', obrigatorio=False)
 
+@com_retentativa
+def ler_banda(caminho, banda=1):
+    with rasterio.open(caminho) as s_:
+        return s_.read(banda)
+
 def mb_agosto_bruto_na_grade(label, perfil):
     return para_grade(caminho_mb_agosto(label), perfil)
 
@@ -589,7 +654,7 @@ if not etapa_feita('etapa3_recall_iou'):
             continue
         _, _, perfil = ler_dnbr(cd)
         mb, _ = mb_agosto_na_grade(lab, perfil)
-        px = area_pixel_nominal_km2(perfil)
+        px = area_pixel_nominal_km2(perfil, geom_mun(lab))
         a_mb = mb.sum() * px
         for km in BUFFERS_SENS_KM:
             pol = CLUSTERS[km].loc[lab]
@@ -672,11 +737,13 @@ assert EXTRAIDO, '[D4] Nenhum dos notebooks originais foi encontrado — D4 não
 
 REF_NB = NOTEBOOKS_ORIGINAIS_D4[0] if NOTEBOOKS_ORIGINAIS_D4[0] in EXTRAIDO else next(iter(EXTRAIDO))
 E = EXTRAIDO[REF_NB]
-cands = [NOME_FUNCAO_PERMUTACAO] if NOME_FUNCAO_PERMUTACAO else E['cand']
-if len(cands) != 1:
-    raise RuntimeError(f'[D4] Candidatas a função de permutação em {REF_NB}: {E["cand"]}. '
-                       'Preencha NOME_FUNCAO_PERMUTACAO com a que gerou a tarefa2 e rode de novo.')
-NOME_FUNC = cands[0]
+# Candidatas em ordem: as que o próprio notebook chama primeiro. A escolha final é feita na 3.4, pela que
+# reproduz o p antigo; aqui só se registra a primeira para o arquivo de extração.
+_chamadas = [c['funcao'] for c in E['chamadas']]
+CANDIDATAS_D4 = [NOME_FUNCAO_PERMUTACAO] if NOME_FUNCAO_PERMUTACAO else (
+    [n for n in E['cand'] if n in _chamadas] + [n for n in E['cand'] if n not in _chamadas])
+assert CANDIDATAS_D4, f'[D4] Nenhuma função de permutação encontrada em {REF_NB}.'
+NOME_FUNC = CANDIDATAS_D4[0]
 
 with open(SUB['03_permutacao'] / 'funcao_original_extraida.py', 'w', encoding='utf-8') as f:
     f.write(f'# Extraído sem alteração de: {E["caminho"]}\n# Função: {NOME_FUNC} '
@@ -701,8 +768,8 @@ print('\nCONSTANTES (nº de permutações, semente, resolução etc.):',
 # %% [markdown]
 # ### 3.4 Executar a função original e conferir o mapeamento dos argumentos
 # A função é carregada no namespace a partir do texto original (imports + constantes literais + funções).
-# O notebook **sugere** o que passar em cada argumento pelo nome do argumento. **Leia os pontos de chamada
-# acima, ajuste `MAPEAMENTO_D4` se preciso e marque `CONFIRMO_MAPEAMENTO_D4 = True`.**
+# O notebook escolhe sozinho o que passar em cada argumento (pelo nome do argumento) e **só aceita** a escolha se a
+# função reproduzir o p antigo (3.5). Se nenhuma combinação reproduzir, para e mostra as tentativas.
 #
 # Fichas disponíveis: `CLUSTER_GEOM` (shapely no CRS do dNBR), `CLUSTER_GDF`, `CLUSTER_MASK` (máscara na grade),
 # `REF_MASK` (dNBR ≥ 0,27 ou MapBiomas, booleano), `REF_ARRAY` (dNBR em float; MapBiomas como 1,0/0,0),
@@ -725,9 +792,6 @@ for n, d in E['defs'].items():
         exec(d['fonte'], NS_ORIG)
     except Exception as e:
         print('  [def não carregada]', n, '->', type(e).__name__, e)
-FUNC_PERM = NS_ORIG[NOME_FUNC]
-ASSINATURA = inspect.signature(FUNC_PERM)
-print('Assinatura original:', NOME_FUNC, ASSINATURA)
 
 def sugerir_mapeamento(assinatura):
     sug = {}
@@ -762,16 +826,9 @@ def sugerir_mapeamento(assinatura):
             sug[nome] = '??? (obrigatório, sem sugestão)'
     return sug
 
-MAPEAMENTO_D4 = {}               # deixe vazio para usar a sugestão, ou escreva o mapeamento final aqui
-CONFIRMO_MAPEAMENTO_D4 = False   # marque True depois de conferir com os pontos de chamada (3.3)
+MAPEAMENTO_D4 = {}               # opcional: mapeamento manual (só se a sugestão automática não reproduzir os p)
 TOL_P_VALIDACAO = 0.02           # tolerância de reprodução dos p antigos (cluster × dNBR); ver relatório
-
-MAP_D4 = MAPEAMENTO_D4 or sugerir_mapeamento(ASSINATURA)
-print('Mapeamento em uso:', json.dumps(MAP_D4, indent=2, ensure_ascii=False))
-if not CONFIRMO_MAPEAMENTO_D4:
-    raise RuntimeError('[D4] Confira o mapeamento acima contra os pontos de chamada do original e marque '
-                       'CONFIRMO_MAPEAMENTO_D4 = True (passo único). Nada foi calculado ainda.')
-assert not any(str(v).startswith('???') for v in MAP_D4.values()), '[D4] Há argumento obrigatório sem mapeamento.'
+FUNC_PERM, MAP_D4 = None, None   # definidos na 3.5 pela candidata que reproduz o p antigo
 
 def _fichas(label, referencia):
     """Monta os objetos que podem ser passados à função original, para referencia 'dnbr' ou 'mb'."""
@@ -799,10 +856,11 @@ def _fichas(label, referencia):
             'MUNICIPIO_GEOM': gpd.GeoSeries([geom_mun(label)], crs='EPSG:4326').to_crs(perfil['crs']).iloc[0],
             'FOCOS_GDF': focos.to_crs(perfil['crs']) if focos is not None else None}
 
-def chamar_original(label, referencia):
+def chamar_original(label, referencia, func=None, mapa=None):
     f = _fichas(label, referencia)
-    kwargs = {k: (v[1] if isinstance(v, tuple) and v[0] == 'LITERAL' else f[v]) for k, v in MAP_D4.items()}
-    return FUNC_PERM(**kwargs)
+    mapa = mapa or MAP_D4
+    kwargs = {k: (v[1] if isinstance(v, tuple) and v[0] == 'LITERAL' else f[v]) for k, v in mapa.items()}
+    return (func or FUNC_PERM)(**kwargs)
 
 def _numeros(o, caminho=()):
     """Lista (caminho, valor) de todos os números dentro do retorno da função (dict/tupla/lista/Series)."""
@@ -831,19 +889,41 @@ def _pegar(o, caminho):
 # %%
 ARQ_VAL_D4 = SUB['03_permutacao'] / 'd4_validacao_reproducao_p_cluster_x_dnbr.csv'
 CAMPO_P = None
+ARQ_ESCOLHA_D4 = SUB['03_permutacao'] / 'd4_funcao_escolhida.json'
 if not etapa_feita('etapa3_validacao_d4'):
     ordem = [m for m in T2['municipio'] if m in CLUSTERS[3].index]
+    # Escolha automática: a primeira candidata (com o mapeamento sugerido ou o manual) cujo retorno, no primeiro
+    # município da ordem original, contém o p da tarefa2. Nada da função é alterado.
+    lab0 = ordem[0]
+    p0 = float(MUN.set_index('label').loc[lab0, 'p_cluster_x_dnbr_tabela'])
+    tentativas_d4 = []
+    for nome in CANDIDATAS_D4:
+        fn = NS_ORIG.get(nome)
+        if fn is None:
+            continue
+        mapa = MAPEAMENTO_D4 or sugerir_mapeamento(inspect.signature(fn))
+        if any(str(v).startswith('???') for v in mapa.values()):
+            tentativas_d4.append((nome, 'argumento obrigatório sem sugestão', mapa)); continue
+        try:
+            ret = chamar_original(lab0, 'dnbr', fn, mapa)
+        except Exception as e:
+            tentativas_d4.append((nome, f'{type(e).__name__}: {e}', mapa)); continue
+        dif = sorted(_numeros(ret), key=lambda cv: abs(cv[1] - p0))
+        if dif and abs(dif[0][1] - p0) <= TOL_P_VALIDACAO:
+            FUNC_PERM, MAP_D4, CAMPO_P, NOME_FUNC = fn, mapa, dif[0][0], nome
+            break
+        tentativas_d4.append((nome, f'retorno sem o p da tarefa2 ({p0}): {repr(ret)[:200]}', mapa))
+    if FUNC_PERM is None:
+        raise RuntimeError('[D4] PARADA: nenhuma função de permutação do 08_05 reproduziu o p antigo de '
+                           f'{lab0} com o mapeamento automático. Tentativas: {tentativas_d4}. '
+                           'Mapeamento manual possível em MAPEAMENTO_D4 (ver pontos de chamada na 3.3).')
+    print(f'[D4] função escolhida: {NOME_FUNC}{inspect.signature(FUNC_PERM)} · mapeamento {MAP_D4} · campo p {CAMPO_P}')
+    registrar_decisao('D4_funcao_e_mapeamento', f'{NOME_FUNC}; mapeamento {MAP_D4}; p lido do campo {CAMPO_P!r}.')
+    ARQ_ESCOLHA_D4.write_text(json.dumps({'nome': NOME_FUNC, 'mapa': MAP_D4}, ensure_ascii=False), encoding='utf-8')
     linhas = []
     for lab in ordem:
         p_tab = float(MUN.set_index('label').loc[lab, 'p_cluster_x_dnbr_tabela'])
         ret = chamar_original(lab, 'dnbr')
-        if CAMPO_P is None:
-            nums = _numeros(ret)
-            dif = sorted(nums, key=lambda cv: abs(cv[1] - p_tab))
-            assert dif and abs(dif[0][1] - p_tab) <= TOL_P_VALIDACAO, \
-                f'[D4] Nenhum número do retorno bate com o p da tarefa2 em {lab} (p={p_tab}). Retorno: {ret!r}'
-            CAMPO_P = dif[0][0]
-            registrar_decisao('D4_campo_p', f'p-valor lido do campo {CAMPO_P!r} do retorno de {NOME_FUNC}.')
         p = _pegar(ret, CAMPO_P)
         linhas.append({'label': lab, 'p_tabela_cluster_x_dnbr': p_tab, 'p_reproduzido': p, 'dif': p - p_tab})
         print(f'  {lab:28s} p_tabela={p_tab:.4f}  p_reproduzido={p:.4f}')
@@ -858,6 +938,9 @@ if not etapa_feita('etapa3_validacao_d4'):
                                       f'maior diferença {V["dif"].abs().max():.4f} (tolerância {TOL_P_VALIDACAO}).')
     marcar_etapa('etapa3_validacao_d4', f'{n_exato}/{len(V)} exatos')
 CAMPO_P = tuple(json.loads((SUB['03_permutacao'] / 'campo_p.json').read_text()))
+_esc = json.loads(ARQ_ESCOLHA_D4.read_text(encoding='utf-8'))
+NOME_FUNC, MAP_D4 = _esc['nome'], _esc['mapa']
+FUNC_PERM = NS_ORIG[NOME_FUNC]
 print('[3.5] validação ok:', (SUB['_marcadores'] / 'etapa3_validacao_d4.ok').read_text())
 
 # %% [markdown]
@@ -924,8 +1007,8 @@ print('[4.1] Cobertura:', BANDA_COB, '| Fogo mensal:', BANDA_FOGO, 'valores', _v
 
 # %% [markdown]
 # ### 4.2 Legenda oficial da Coleção 10 (códigos confirmados em arquivo oficial, não de memória)
-# Fonte 1: `CAMINHO_LEGENDA_OFICIAL`, se informado. Fonte 2: a planilha oficial de estatísticas da Col. 10.1 já
-# presente no Drive, **se** ela trouxer o código numérico do pixel. Os grupos são atribuídos pelo **nome oficial**
+# Fonte 1: `CAMINHO_LEGENDA_OFICIAL`, se informado. Fonte 2: `data/legends.js` do toolkit oficial do MapBiomas
+# (bloco Brasil; 5 códigos-âncora conferidos). Fonte 3: a planilha oficial de estatísticas da Col. 10.1 do Drive. Os grupos são atribuídos pelo **nome oficial**
 # da classe (inglês ou português). Grava `04_gee/legenda_oficial_usada.csv`.
 
 # %%
@@ -934,32 +1017,65 @@ ARQ_LEG = SUB['04_gee'] / 'legenda_oficial_usada.csv'
 def _limpar_nome_classe(s):
     return re.sub(r'^\s*\d+(\.\d+)*\.?\s*', '', str(s)).strip()
 
+def _legenda_toolkit():
+    """Toolkit oficial do MapBiomas (github.com/mapbiomas/user-toolkit, data/legends.js, bloco 'mapbiomas-brazil').
+    O arquivo cobre todos os códigos que uma coleção do Brasil pode ter (não é específico da 10.1); por isso cinco
+    códigos-âncora são conferidos antes de usar."""
+    import urllib.request
+    url = 'https://raw.githubusercontent.com/mapbiomas/user-toolkit/master/data/legends.js'
+    txt = urllib.request.urlopen(url, timeout=60).read().decode('utf-8')
+    (SUB['04_gee'] / 'legends_toolkit_mapbiomas.js').write_text(txt, encoding='utf-8')
+    i = txt.find("'mapbiomas-brazil'")
+    assert i >= 0, 'bloco mapbiomas-brazil não encontrado no legends.js'
+    j = txt.find("'mapbiomas-", i + 10)
+    bloco = txt[i:j if j > 0 else None]
+    pares = {}
+    for cod, nome in re.findall(r"['\"](\d+)['\"]\s*:\s*['\"]([^'\"]+)['\"]", bloco):
+        pares.setdefault(int(cod), nome)
+    ancoras = {3: 'forest formation', 15: 'pasture', 20: 'sugar cane', 21: 'mosaic of uses', 39: 'soybean'}
+    assert all(norm_nome(pares.get(c, '')) == n for c, n in ancoras.items()), \
+        f'códigos-âncora não conferem no legends.js: { {c: pares.get(c) for c in ancoras} }'
+    df = pd.DataFrame({'codigo': list(pares), 'classe_nome': list(pares.values())})
+    df['fonte'] = f'{url} (bloco mapbiomas-brazil; âncoras 3/15/20/21/39 conferidas)'
+    return df
+
+def _legenda_planilha(fonte):
+    planilhas = (pd.read_excel(fonte, sheet_name=None, nrows=50) if str(fonte).lower().endswith(('xls', 'xlsx'))
+                 else {'csv': pd.read_csv(fonte, nrows=50)})
+    for aba, cab in planilhas.items():
+        col_cod = next((c for c in cab.columns if str(c).strip().lower() in
+                        ('class', 'class_id', 'id', 'pixel_value', 'codigo', 'código', 'value', 'classe_id')
+                        and pd.api.types.is_integer_dtype(cab[c].dropna())), None)
+        col_nome = next((c for c in cab.columns if str(c).strip().lower() in
+                         ('class_level_4', 'class_name', 'description', 'classe', 'descricao', 'descrição',
+                          'nome', 'name', 'level_4', 'label')), None)
+        if col_cod is None or col_nome is None:
+            continue
+        df = (pd.read_excel(fonte, sheet_name=aba, usecols=[col_cod, col_nome])
+              if str(fonte).lower().endswith(('xls', 'xlsx')) else pd.read_csv(fonte, usecols=[col_cod, col_nome]))
+        df = df.dropna().drop_duplicates()
+        df = pd.DataFrame({'codigo': df[col_cod].astype(int), 'classe_nome': df[col_nome].map(_limpar_nome_classe)})
+        df = df.drop_duplicates('codigo')
+        df['fonte'] = f'{fonte} [aba {aba}; colunas {col_cod}/{col_nome}]'
+        return df
+    return None
+
 def carregar_legenda_oficial():
-    fontes = [CAMINHO_LEGENDA_OFICIAL] if CAMINHO_LEGENDA_OFICIAL else []
-    fontes.append(achar('MAPBIOMAS_BRAZIL-COVERAGE_STATISTICS-COL.10.1-MUNICIPALITIES_STATES_BIOMES.xlsx', obrigatorio=False))
-    for fonte in [f for f in fontes if f]:
-        planilhas = (pd.read_excel(fonte, sheet_name=None, nrows=50) if str(fonte).lower().endswith(('xls', 'xlsx'))
-                     else {'csv': pd.read_csv(fonte, nrows=50)})
-        for aba, cab in planilhas.items():
-            col_cod = next((c for c in cab.columns if str(c).strip().lower() in
-                            ('class', 'class_id', 'id', 'pixel_value', 'codigo', 'código', 'value', 'classe_id')
-                            and pd.api.types.is_integer_dtype(cab[c].dropna())), None)
-            col_nome = next((c for c in cab.columns if str(c).strip().lower() in
-                             ('class_level_4', 'class_name', 'description', 'classe', 'descricao', 'descrição',
-                              'nome', 'name', 'level_4')), None)
-            if col_cod is None or col_nome is None:
-                continue
-            if str(fonte).lower().endswith(('xls', 'xlsx')):
-                df = pd.read_excel(fonte, sheet_name=aba, usecols=[col_cod, col_nome])
-            else:
-                df = pd.read_csv(fonte, usecols=[col_cod, col_nome])
-            df = df.dropna().drop_duplicates()
-            df = pd.DataFrame({'codigo': df[col_cod].astype(int), 'classe_nome': df[col_nome].map(_limpar_nome_classe)})
-            df = df.drop_duplicates('codigo')
-            df['fonte'] = f'{fonte} [aba {aba}; colunas {col_cod}/{col_nome}]'
+    """Ordem: arquivo indicado em CAMINHO_LEGENDA_OFICIAL → toolkit oficial (legends.js) → planilha oficial de
+    estatísticas da Col. 10.1 no Drive (lenta: 78 MB)."""
+    if CAMINHO_LEGENDA_OFICIAL:
+        df = _legenda_planilha(CAMINHO_LEGENDA_OFICIAL)
+        if df is not None:
             return df
-    raise RuntimeError('[4.2] Nenhuma fonte oficial com código numérico de classe foi encontrada. Baixe a legenda '
-                       'oficial da Coleção 10 (MapBiomas) e preencha CAMINHO_LEGENDA_OFICIAL (seção 0.3).')
+    try:
+        return _legenda_toolkit()
+    except Exception as e:
+        print('[4.2] toolkit do MapBiomas indisponível:', type(e).__name__, e)
+    est = achar('MAPBIOMAS_BRAZIL-COVERAGE_STATISTICS-COL.10.1-MUNICIPALITIES_STATES_BIOMES.xlsx', obrigatorio=False)
+    df = _legenda_planilha(est) if est else None
+    if df is not None:
+        return df
+    raise RuntimeError('[4.2] Nenhuma fonte oficial de legenda (código → classe) acessível.')
 
 GRUPOS_POR_NOME = {
     'Vegetação nativa': ['forest formation', 'savanna formation', 'mangrove', 'floodable forest',
@@ -968,20 +1084,24 @@ GRUPOS_POR_NOME = {
                          'formacao florestal', 'formacao savanica', 'mangue', 'floresta alagavel', 'restinga arborea',
                          'restinga arborizada', 'campo alagado e area pantanosa', 'formacao campestre', 'apicum',
                          'restinga herbacea', 'afloramento rochoso', 'outras formacoes nao florestais',
-                         'outra formacao nao florestal'],
+                         'outra formacao nao florestal', 'grassland formation', 'flooded savanna',
+                         'other non-forest natural formation', 'herbaceous and shrubby vegetation', 'forest',
+                         'savana alagavel', 'vegetacao herbacea e arbustiva', 'floresta'],
     'Pastagem': ['pasture', 'pastagem'],
     'Cana-de-açúcar': ['sugar cane', 'cana'],
     'Outras lavouras temporárias': ['soybean', 'soja', 'rice', 'arroz', 'cotton', 'algodao', 'algodao (beta)',
-                                    'cotton (beta)', 'other temporary crops', 'outras lavouras temporarias'],
+                                    'cotton (beta)', 'other temporary crops', 'outras lavouras temporarias',
+                                    'temporary crop', 'lavoura temporaria'],
     'Lavouras perenes': ['coffee', 'cafe', 'citrus', 'palm oil', 'dende', 'other perennial crops',
-                         'outras lavouras perenes'],
+                         'outras lavouras perenes', 'perennial crop', 'lavoura perene'],
     'Silvicultura': ['forest plantation', 'silvicultura'],
     'Mosaico de usos': ['mosaic of uses', 'mosaico de usos'],
     'Área não vegetada/urbana': ['beach, dune and sand spot', 'praia, duna e areal', 'urban area', 'area urbanizada',
                                  'mining', 'mineracao', 'photovoltaic power plant', 'photovoltaic project',
                                  'usina fotovoltaica', 'other non vegetated areas', 'outras areas nao vegetadas',
-                                 'outra area nao vegetada'],
-    'Água': ['river, lake and ocean', 'rio, lago e oceano', 'aquaculture', 'aquicultura'],
+                                 'outra area nao vegetada', 'photovoltaic power plant (beta)', 'non vegetated area',
+                                 'area nao vegetada'],
+    'Água': ['river, lake and ocean', 'rio, lago e oceano', 'aquaculture', 'aquicultura', 'water', 'agua'],
 }
 ORDEM_GRUPOS = ['Água', 'Cana-de-açúcar', 'Silvicultura', 'Pastagem', 'Outras lavouras temporárias',
                 'Vegetação nativa', 'Lavouras perenes', 'Área não vegetada/urbana', 'Mosaico de usos', 'Sem classe']
@@ -1053,8 +1173,8 @@ def compute_pixels_grade(imagem, perfil, dtype, bloco=1024):
     """Baixa a imagem do GEE exatamente na grade (CRS + transform) do perfil, em blocos (limite do computePixels).
     Reamostragem = padrão do Earth Engine (vizinho mais próximo)."""
     H, W, t = perfil['height'], perfil['width'], perfil['transform']
-    epsg = rasterio.crs.CRS.from_user_input(perfil['crs']).to_epsg()
-    crs_req = {'crsCode': f'EPSG:{epsg}'} if epsg else {'crsWkt': rasterio.crs.CRS.from_user_input(perfil['crs']).to_wkt()}
+    _c = crs_para_ee(perfil['crs'])
+    crs_req = {'crsCode': _c} if _c.startswith('EPSG:') else {'crsWkt': _c}
     nb = imagem.bandNames().size().getInfo()
     out = np.zeros((nb, H, W), dtype)
     for r0 in range(0, H, bloco):
@@ -1098,7 +1218,7 @@ if not etapa_feita('etapa4_datas'):
             dn, val, perfil = ler_dnbr(cd)
             mm = mascara_poligono(geom_mun(lab), perfil) & val
             media_local = float(dn[mm].mean()) if mm.any() else np.nan
-            media_ee = dnbr_ee.reduceRegion(ee.Reducer.mean(), g, crs=f'EPSG:{perfil["crs"].to_epsg()}',
+            media_ee = dnbr_ee.reduceRegion(ee.Reducer.mean(), g, crs=crs_para_ee(perfil['crs']),
                                             crsTransform=list(perfil['transform'])[:6], maxPixels=1e10).getInfo().get('dNBR')
             lin.update({'media_dnbr_local': media_local, 'media_dnbr_replicado': media_ee,
                         'datas_confirmadas': (media_ee is not None and abs(media_ee - media_local) <= 0.005)})
@@ -1167,8 +1287,7 @@ if not ARQ_CHK_AGO.exists() or 'chk_agosto' in FORCAR:
             continue
         _, val, perfil = ler_dnbr(cd)
         mm = mascara_poligono(geom_mun(lab), perfil) & val
-        with rasterio.open(arq_fogo(lab, 'original')) as s:
-            m8 = s.read(1) == 8
+        m8 = ler_banda(arq_fogo(lab, 'original')) == 8
         bruto, bruto_val = mb_agosto_na_grade(lab, perfil)
         dom = mm & bruto_val
         u = (m8 | bruto)[dom].sum()
@@ -1216,14 +1335,13 @@ def processar_municipio(label, versao):
         return None
     dn, val, perfil = ler_dnbr(cd)
     mun = mascara_poligono(geom_mun(label), perfil)
-    px_nom = area_pixel_nominal_km2(perfil)
-    px = px_nom * fator_area_igual(geom_mun(label), perfil['crs'])
+    px_nom = area_pixel_nominal_km2(perfil, geom_mun(label))
+    px = (px_nom if rasterio.crs.CRS.from_user_input(perfil['crs']).is_geographic
+          else px_nom * fator_area_igual(geom_mun(label), perfil['crs']))
     d = (dn >= LIMIAR_DNBR) & val
     dom = mun & val
-    with rasterio.open(arq_cob(label, versao)) as s:
-        cob = {2023: s.read(1), 2024: s.read(2)}
-    with rasterio.open(arq_fogo(label, versao)) as s:
-        mes = s.read(1)
+    cob = {2023: ler_banda(arq_cob(label, versao), 1), 2024: ler_banda(arq_cob(label, versao), 2)}
+    mes = ler_banda(arq_fogo(label, versao), 1)
     mb_ago_bruto = mb_agosto_bruto_na_grade(label, perfil)
     mb_ago, mb_ago_val = mb_agosto_na_grade(label, perfil)
     tem_meses = label in MESES_D5
@@ -1592,7 +1710,7 @@ def configurar_fonte_inter():
     if not destino.exists():
         import urllib.request
         try:
-            urllib.request.urlretrieve('https://github.com/google/fonts/raw/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf',
+            urllib.request.urlretrieve('https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf',
                                        destino)
         except Exception as e:
             print('[fonte] não consegui baixar a Inter:', e)
@@ -1677,10 +1795,8 @@ plt.close(fig)
 def mapa_pitangueiras(versao='original'):
     dn, val, perfil = ler_dnbr(caminho_dnbr('Pitangueiras', versao))
     mun = mascara_poligono(geom_mun('Pitangueiras'), perfil)
-    with rasterio.open(arq_cob('Pitangueiras', versao)) as s:
-        cv = s.read(2)
-    with rasterio.open(arq_fogo('Pitangueiras', versao)) as s:
-        mb = np.isin(s.read(1), MESES_D5['Pitangueiras'])
+    cv = ler_banda(arq_cob('Pitangueiras', versao), 2)
+    mb = np.isin(ler_banda(arq_fogo('Pitangueiras', versao)), MESES_D5['Pitangueiras'])
     d = (dn >= LIMIAR_DNBR) & val
     dom = mun & val
     rgb = np.ones(cv.shape + (3,))
@@ -1695,14 +1811,17 @@ def mapa_pitangueiras(versao='original'):
     linhas, colunas = np.where(mun)
     r0, r1, c0, c1 = linhas.min(), linhas.max() + 1, colunas.min(), colunas.max() + 1
     t = perfil['transform']
-    ext = [(t.c + c0 * t.a) / 1000, (t.c + c1 * t.a) / 1000, (t.f + r1 * t.e) / 1000, (t.f + r0 * t.e) / 1000]
+    _geo = rasterio.crs.CRS.from_user_input(perfil['crs']).is_geographic
+    _k = 1 if _geo else 1000
+    ext = [(t.c + c0 * t.a) / _k, (t.c + c1 * t.a) / _k, (t.f + r1 * t.e) / _k, (t.f + r0 * t.e) / _k]
     fig, ax = plt.subplots(figsize=(7.5, 6.2))
     ax.imshow(rgb[r0:r1, c0:c1], extent=ext, interpolation='nearest')
     contorno = gpd.GeoSeries([geom_mun('Pitangueiras')], crs='EPSG:4326').to_crs(perfil['crs']).boundary
     for geom in getattr(contorno.iloc[0], 'geoms', [contorno.iloc[0]]):
         x, y = geom.xy
-        ax.plot(np.array(x) / 1000, np.array(y) / 1000, color='#191919', linewidth=0.8)
-    ax.set_xlabel(f'E (km, {perfil["crs"].to_string()})'); ax.set_ylabel('N (km)')
+        ax.plot(np.array(x) / _k, np.array(y) / _k, color='#191919', linewidth=0.8)
+    ax.set_xlabel('Longitude (°)' if _geo else f'E (km, {perfil["crs"].to_string()})')
+    ax.set_ylabel('Latitude (°)' if _geo else 'N (km)')
     grupos_presentes = [g for g in ORDEM_GRUPOS if g in {COD2GRUPO.get(int(c)) for c in np.unique(cv[mun])}]
     leg1 = ax.legend(handles=[Patch(color=c, label=n) for n, c in cores_z.items()], title='Zonas', fontsize=7,
                      title_fontsize=8, frameon=False, loc='upper left', bbox_to_anchor=(1.01, 1))
@@ -1868,5 +1987,6 @@ R.append('\n## Arquivos gerados\n' + ''.join(
     if p.is_file() and '_marcadores' not in p.parts and '_fonte' not in p.parts
     and not p.name.endswith('.parcial') and 'por_municipio' not in p.parts))
 R.append(f'- `05_zonas/por_municipio/` ({len(list((SUB["05_zonas"] / "por_municipio").glob("*")))} arquivos por município)\n')
+gravar_insumos()
 (OUT / 'RELATORIO.md').write_text('\n'.join(R), encoding='utf-8')
 print('RELATORIO.md gravado em', OUT / 'RELATORIO.md')
