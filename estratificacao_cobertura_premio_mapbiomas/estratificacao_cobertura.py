@@ -426,8 +426,8 @@ def epsg_utm_sirgas2000(lon):
 #
 # **Checagem D6 (antes de qualquer análise):** a área tem que reproduzir `area_cluster_km2` da Tarefa 3
 # (= "Área ST-DBSCAN" da Tabela) nos 52 municípios com **erro ≤ 1%**. Como o CRS métrico e o recorte usados
-# originalmente não estão no código acessível, testamos variantes em ordem fixa (a primeira é a do `08_06`:
-# EPSG:5880, sem recorte). Fica a **primeira variante que passa nos 52**. Se nenhuma passar, a célula **para**
+# originalmente não estão no código acessível, testamos variantes em ordem fixa: sem recorte (a do `08_06`),
+# recorte no polígono do município e recorte no retângulo do raster dNBR. Fica a **primeira variante que passa nos 52**. Se nenhuma passar, a célula **para**
 # e mostra a tabela de desvios. Também gera os polígonos de 1 e 2 km para a sensibilidade.
 
 # %%
@@ -459,14 +459,30 @@ def eps_do_catalogo(label):
         pass
     return EPS_KM_PADRAO, 'padrão 3,0 km'
 
-VARIANTES_D6 = [('EPSG:5880', False), ('UTM', False), (CRS_AREA_IGUAL, False),
-                ('EPSG:5880', True), ('UTM', True), (CRS_AREA_IGUAL, True)]
+# recorte: 'sem_recorte' | 'municipio' (polígono IBGE) | 'bbox_dnbr' (retângulo do raster dNBR_bruto do município).
+# Diagnóstico da 1ª execução (27/11/2026): sem recorte, 31/52 ficavam 1–19% ACIMA da Tabela; em Trabiju, recortar o
+# buffer de 3 km pelo retângulo do raster dNBR dá 79,555 km² (Tabela 79,883; 0,4%). O original media o cluster
+# dentro da extensão do raster dNBR. A variante entra na mesma bateria; o critério (≤ 1% nos 52) não muda.
+VARIANTES_D6 = [('EPSG:5880', 'sem_recorte'), ('UTM', 'sem_recorte'), (CRS_AREA_IGUAL, 'sem_recorte'),
+                ('EPSG:5880', 'municipio'), ('UTM', 'municipio'), (CRS_AREA_IGUAL, 'municipio'),
+                ('UTM', 'bbox_dnbr'), ('EPSG:5880', 'bbox_dnbr'), (CRS_AREA_IGUAL, 'bbox_dnbr')]
+
+def bbox_dnbr(label, crs_metrico):
+    """Retângulo do dNBR_bruto do município (extensão do raster), no CRS métrico pedido."""
+    cam = achar(f'dNBR_bruto_{label}_2024.tif', obrigatorio=False)
+    if cam is None:
+        return None
+    with rasterio.open(cam) as r:
+        return gpd.GeoSeries([shapely.geometry.box(*r.bounds)], crs=r.crs).to_crs(crs_metrico).iloc[0]
 
 def poligono_cluster(focos, raio_m, crs_metrico, recortar, label):
     g = focos.to_crs(crs_metrico)
     pol = unary_union(list(g.geometry.buffer(raio_m)))
-    if recortar:
+    if recortar == 'municipio':
         pol = pol.intersection(gpd.GeoSeries([geom_mun(label)], crs='EPSG:4326').to_crs(crs_metrico).iloc[0])
+    elif recortar == 'bbox_dnbr':
+        bb = bbox_dnbr(label, crs_metrico)
+        pol = pol.intersection(bb) if bb is not None else shapely.geometry.Polygon()
     return pol
 
 ARQ_D6 = SUB['02_clusters'] / 'd6_reproducao_area_st_dbscan.csv'
@@ -486,7 +502,7 @@ if not etapa_feita('etapa2_clusters'):
         for crs, rec in VARIANTES_D6:
             crs_ef = utm if crs == 'UTM' else crs
             a = poligono_cluster(focos, eps * 1000, crs_ef, rec, lab).area / 1e6
-            lin[f'area__{crs}__{"recorte" if rec else "sem_recorte"}'] = a
+            lin[f'area__{crs}__{rec}'] = a
         linhas.append(lin)
     D6 = pd.DataFrame(linhas)
     cols_var = [c for c in D6.columns if c.startswith('area__')]
@@ -496,9 +512,9 @@ if not etapa_feita('etapa2_clusters'):
 
     escolhida = None
     for crs, rec in VARIANTES_D6:
-        col = f'desvio_rel__{crs}__{"recorte" if rec else "sem_recorte"}'
+        col = f'desvio_rel__{crs}__{rec}'
         n_ok = int((D6[col] <= TOL_AREA_D6).sum())
-        print(f'  variante {crs:12s} {"com recorte" if rec else "sem recorte":12s}: {n_ok}/{len(D6)} dentro de 1%  '
+        print(f'  variante {crs:12s} {rec:12s}: {n_ok}/{len(D6)} dentro de 1%  '
               f'(pior desvio {100 * D6[col].max():.2f}%)')
         if escolhida is None and n_ok == len(LABELS_CLUSTER) == len(D6):
             escolhida = (crs, rec)
@@ -508,7 +524,7 @@ if not etapa_feita('etapa2_clusters'):
             f'Desvios por município e variante em {ARQ_D6}. Reportar antes de seguir (decisão D6).')
     crs_sel, rec_sel = escolhida
     registrar_decisao('D6_variante', f'Polígono do cluster = buffer de eps (3 km) sobre os focos de ago/24, dissolvido, '
-                                     f'CRS métrico {crs_sel}, {"com" if rec_sel else "sem"} recorte no município: '
+                                     f'CRS métrico {crs_sel}, recorte = {rec_sel}: '
                                      f'primeira variante (ordem fixa) que reproduziu a Área ST-DBSCAN nos 52 com erro ≤ 1%.')
     # Polígonos finais: eps (=3 km) + 1 e 2 km para sensibilidade, guardados em EPSG:4326
     for km in BUFFERS_SENS_KM:
