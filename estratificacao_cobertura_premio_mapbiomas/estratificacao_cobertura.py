@@ -718,7 +718,21 @@ def extrair_codigo_original(caminho):
         for no in ast.walk(arv):
             if isinstance(no, ast.FunctionDef):
                 defs[no.name] = {'celula': i, 'linha': no.lineno, 'fonte': ast.get_source_segment(src, no)}
-    cand = [n for n, d in defs.items() if 'perm' in n.lower() or 'permut' in (d['fonte'] or '').lower()]
+    # Candidata = função que gera IoU "ao acaso" (embaralha, sorteia ou desloca pixels) ou cujo nome indica
+    # permutação/significância. Ordem: as chamadas na célula que grava a tarefa2 vêm primeiro (definido abaixo).
+    rx_proc = re.compile(r'permut|shuffl|embaralh|pseudo|np\.roll|\broll\(|random|aleat|n_perm|999', re.I)
+    rx_iou = re.compile(r'iou|jaccard|intersec', re.I)
+    rx_nome = re.compile(r'perm|signif|monte|aleat|random|pseudo|nulo|null', re.I)
+    cand = [n for n, d in defs.items()
+            if rx_nome.search(n) or (rx_proc.search(d['fonte'] or '') and rx_iou.search(d['fonte'] or ''))]
+    # funções chamadas dentro das células que gravam a tarefa2 (o procedimento que gerou o p da Tabela)
+    nomes_tarefa2 = set()
+    for i, src, arv in blocos:
+        if 'tarefa2' in src or 'pseudo_iou' in src:
+            nomes_tarefa2 |= {no.func.id for no in ast.walk(arv) if isinstance(no, ast.Call)
+                              and isinstance(no.func, ast.Name) and no.func.id in defs}
+    cand = [n for n in cand if n in nomes_tarefa2] + [n for n in cand if n not in nomes_tarefa2] + \
+           [n for n in nomes_tarefa2 if n not in cand]
     for i, src, arv in blocos:
         for no in ast.walk(arv):
             if isinstance(no, ast.Call) and isinstance(no.func, ast.Name) and no.func.id in cand:
@@ -726,23 +740,45 @@ def extrair_codigo_original(caminho):
                                  'chamada': ast.get_source_segment(src, no)})
     return defs, imports, consts, cand, chamadas
 
+def salvar_codigo_relevante(caminho, destino):
+    """Grava (arquivo pequeno, só texto) toda célula de código do notebook original ligada à permutação/tarefa2,
+    inteira e sem alteração, para conferência e para o caso de a permutação não estar numa função."""
+    nb = json.load(open(caminho, encoding='utf-8'))
+    rx = re.compile(r'permut|shuffl|embaralh|pseudo|np\.roll|n_perm|999|tarefa2|p_valor|signific', re.I)
+    partes = []
+    for i, c in enumerate(nb.get('cells', [])):
+        if c.get('cell_type') != 'code':
+            continue
+        src = ''.join(c['source']) if isinstance(c['source'], list) else c['source']
+        if rx.search(src):
+            partes.append(f'# ======== célula {i} ========\n{src}\n')
+    destino.write_text(f'# Extraído sem alteração de: {caminho}\n\n' + '\n'.join(partes), encoding='utf-8')
+    return len(partes)
+
 EXTRAIDO = {}
 for nome_nb in NOTEBOOKS_ORIGINAIS_D4:
     cam = achar(nome_nb, obrigatorio=False)
     if cam is None:
         print(f'[D4] não achei {nome_nb} no Drive'); continue
+    n_cel = salvar_codigo_relevante(cam, SUB['03_permutacao'] / f'codigo_relevante_{nome_nb[:5]}.py')
+    print(f'[D4] {nome_nb}: {n_cel} células ligadas à permutação salvas em 03_permutacao/codigo_relevante_{nome_nb[:5]}.py')
     EXTRAIDO[nome_nb] = dict(zip(['defs', 'imports', 'consts', 'cand', 'chamadas'], extrair_codigo_original(cam)))
     EXTRAIDO[nome_nb]['caminho'] = cam
 assert EXTRAIDO, '[D4] Nenhum dos notebooks originais foi encontrado — D4 não pode reusar a função original.'
 
-REF_NB = NOTEBOOKS_ORIGINAIS_D4[0] if NOTEBOOKS_ORIGINAIS_D4[0] in EXTRAIDO else next(iter(EXTRAIDO))
+# Notebook de referência: o 08_05; se ele não tiver candidata, o 08_04 (mesmo procedimento para os 33 novos).
+REF_NB = next((nb for nb in NOTEBOOKS_ORIGINAIS_D4 if nb in EXTRAIDO and EXTRAIDO[nb]['cand']),
+              NOTEBOOKS_ORIGINAIS_D4[0] if NOTEBOOKS_ORIGINAIS_D4[0] in EXTRAIDO else next(iter(EXTRAIDO)))
 E = EXTRAIDO[REF_NB]
 # Candidatas em ordem: as que o próprio notebook chama primeiro. A escolha final é feita na 3.4, pela que
 # reproduz o p antigo; aqui só se registra a primeira para o arquivo de extração.
 _chamadas = [c['funcao'] for c in E['chamadas']]
 CANDIDATAS_D4 = [NOME_FUNCAO_PERMUTACAO] if NOME_FUNCAO_PERMUTACAO else (
     [n for n in E['cand'] if n in _chamadas] + [n for n in E['cand'] if n not in _chamadas])
-assert CANDIDATAS_D4, f'[D4] Nenhuma função de permutação encontrada em {REF_NB}.'
+if not CANDIDATAS_D4:
+    raise RuntimeError('[D4] A permutação do 08_05/08_04 não está escrita como função (está direto numa célula). '
+                       'O código original foi salvo, sem alteração, em 03_permutacao/codigo_relevante_*.py — '
+                       'avise o Claude para ele ler esse arquivo e encaixar a chamada.')
 NOME_FUNC = CANDIDATAS_D4[0]
 
 with open(SUB['03_permutacao'] / 'funcao_original_extraida.py', 'w', encoding='utf-8') as f:
