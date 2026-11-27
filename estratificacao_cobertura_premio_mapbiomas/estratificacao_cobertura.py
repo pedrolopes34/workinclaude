@@ -209,13 +209,18 @@ print('[BASE]', BASE)
 print('[SAÍDA]', OUT)
 
 # ---- índice do Drive (uma varredura, cacheada) ----
-ARQ_INDICE = SUB['00_config'] / 'indice_drive.csv'
+# Varre o Drive montado inteiro, não só o MyDrive: parte dos insumos (ex.: SP_Municipios_2024.shp, cópias de
+# dNBR/MapBiomas) está na pasta "Downloads" sincronizada do computador, que no Colab aparece em
+# /content/gdrive/Othercomputers/<computador>/..., fora de MyDrive. Drives compartilhados também entram.
+RAIZ_DRIVE = MYDRIVE.parent                       # /content/gdrive
+ARQ_INDICE = SUB['00_config'] / 'indice_drive_v2.csv'
 if ARQ_INDICE.exists() and 'indice' not in FORCAR:
     INDICE = pd.read_csv(ARQ_INDICE)
 else:
     _linhas = []
-    for raiz, dirs, arqs in os.walk(MYDRIVE):
-        if str(raiz).startswith(str(OUT)):          # nunca usa a própria saída como insumo
+    for raiz, dirs, arqs in os.walk(RAIZ_DRIVE, followlinks=True):
+        if str(raiz).startswith(str(OUT)) or '/.Trash' in raiz:   # nunca usa a própria saída como insumo
+            dirs[:] = []
             continue
         for a in arqs:
             p = os.path.join(raiz, a)
@@ -224,9 +229,10 @@ else:
                 _linhas.append((a, p, st.st_mtime, st.st_size))
             except OSError:
                 pass
-    INDICE = pd.DataFrame(_linhas, columns=['nome', 'caminho', 'mtime', 'bytes'])
+    INDICE = pd.DataFrame(_linhas, columns=['nome', 'caminho', 'mtime', 'bytes']).drop_duplicates('caminho')
     INDICE.to_csv(ARQ_INDICE, index=False)
-print(f'[índice] {len(INDICE):,} arquivos no Drive')
+print(f'[índice] {len(INDICE):,} arquivos no Drive (MyDrive + Computadores + Drives compartilhados)')
+print('         por área:', INDICE['caminho'].str.extract(r'/content/gdrive/([^/]+)')[0].value_counts().to_dict())
 
 _INSUMOS = {}
 def achar(padrao, obrigatorio=True, todos=False):
@@ -378,7 +384,10 @@ LABELS_CLUSTER = list(MUN.loc[MUN['tem_cluster'], 'label'])
 # %%
 ARQ_MUN_GPKG = SUB['01_municipios'] / 'municipios_63.gpkg'
 if not etapa_feita('etapa1_municipios'):
-    shp = achar('SP_Municipios_2024.shp')
+    shp = next((c for c in achar('SP_Municipios_2024.shp', todos=True)
+                if all(Path(c).with_suffix(e).exists() for e in ('.dbf', '.shx', '.prj'))), None)
+    if shp is None:
+        raise FileNotFoundError('SP_Municipios_2024.shp com .dbf/.shx/.prj na mesma pasta não encontrado no Drive.')
     gm = gpd.read_file(shp)
     campo_nome = next((c for c in ['NM_MUN', 'NM_MUNICIP', 'NOME', 'NOME_MUN', 'MUNICIPIO', 'NM_MUNICIPIO', 'municipio']
                        if c in gm.columns), None)
