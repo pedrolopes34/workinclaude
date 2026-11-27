@@ -95,10 +95,16 @@ Razão > 1: o grupo aparece mais na zona do que no município; < 1: aparece meno
   município reduz a área dNBR ≥ 0,27 de 584,0 para 121,9 km².
 
 ### 2.4 IoU dNBR × MapBiomas dentro e fora da Cana (55 municípios)
-| Cenário | Dentro da cana | Fora da cana | Wilcoxon |
-|---|---|---|---|
-| Principal (meses D5) | 0,200 | 0,214 | p = 0,36 |
-| Só agosto | 0,025 | 0,045 | p = 0,036 |
+Os valores de IoU são **medianas entre municípios** (os 55 que têm as duas situações). Para comparação, o IoU
+agregado (soma das interseções ÷ soma das uniões dos 55) também aparece na tabela.
+
+| Cenário | Mediana dentro da cana | Mediana fora da cana | Wilcoxon (pareado) | Agregado dentro | Agregado fora |
+|---|---|---|---|---|---|
+| Principal (meses D5) | 0,200 | 0,214 | p = 0,36 | 0,236 | 0,160 |
+| Só agosto | 0,025 | 0,045 | p = 0,036 | 0,088 | 0,052 |
+
+Mediana e agregado apontam em direções opostas (o agregado é dominado pelos municípios com mais área). O texto
+deve dizer qual dos dois está reportando.
 
 ### 2.5 Polígono do cluster: sensibilidade ao raio (mediana entre municípios)
 | Buffer | Recall MapBiomas | IoU cluster × MapBiomas |
@@ -114,6 +120,11 @@ Razão > 1: o grupo aparece mais na zona do que no município; < 1: aparece meno
   mudaram, todos de positivo para negativo: Altinópolis, Sertãozinho, Adamantina, Andradina, Rio Claro, Bebedouro,
   Piracicaba e Miguelópolis. Tabela lado a lado em `criterio_recalculado_lado_a_lado.csv`. A Tabela Final Holística
   não foi alterada.
+- **Após correção de Benjamini–Hochberg (FDR) sobre os 52 testes:** **nenhum** município fica com q < 0,05 (menor
+  q = 0,17). Versão com o cluster sem recorte (a que reproduz a Tabela). A versão com o cluster recortado no
+  município (F2) entra na próxima execução do notebook (seção 10.2).
+- **Testes de enriquecimento (Wilcoxon), cenário principal:** 63 testes (9 grupos × 7 zonas), 45 com p < 0,05 e
+  **44 com q < 0,05** após BH. Só Z1–Z4: 36 testes, 25 com p < 0,05 e 24 com q < 0,05.
 
 ### 2.7 Validação visual × Cobertura 2024
 Pontos sorteados na "área extra" (cluster − MapBiomas). Marcação D8: **limiar divergente**, porque a amostragem
@@ -178,9 +189,11 @@ Os rascunhos abaixo são descritivos e usam só os números acima. Frases interp
 ### 3.5 Discussão — linhas possíveis **[todas a discutir]**
 1. **Complementaridade por tipo de cobertura.** O MapBiomas sozinho concentra-se em áreas de cana; o dNBR sozinho
    alcança mais vegetação nativa. Uma combinação dos dois cobriria mais tipos de paisagem.
-2. **Cautela com "só dNBR".** O dNBR mede mudança espectral entre julho e setembro e também capta colheita: na
-   validação visual, 60 de 92 pontos foram classificados como agrícolas. Z2 deve ser tratada como "mudança
-   detectada, não confirmada como fogo", não como "fogo que o MapBiomas perdeu".
+2. **Cautela com "só dNBR".** O dNBR mede mudança espectral entre julho e setembro e pode captar colheita e outras
+   mudanças agrícolas. Z2 deve ser tratada como "mudança detectada, não confirmada como fogo", não como "fogo que o
+   MapBiomas perdeu". **Atenção:** a validação visual **não** amostrou Z2. Ela amostrou a área do **cluster menos
+   o MapBiomas** (polígono do agrupamento − MapBiomas Fogo, sem usar dNBR). Os 60 de 92 pontos "agrícolas" valem para
+   essa área, não para Z2. O controle fenológico F10 (dNBR em vegetação nativa sem fogo) é o que trata de Z2.
 3. **Resolução temporal.** O agrupamento data cada evento em dias; o MapBiomas é mensal. Isso já está na Tabela
    Final (validação temporal) e reforça a complementaridade.
 4. **Auditoria como contribuição.** A revisão do teste de significância (36 → 28 municípios positivos) mostra
@@ -191,8 +204,13 @@ Os rascunhos abaixo são descritivos e usam só os números acima. Frases interp
 - Zonas "só dNBR" incluem colheita e outras mudanças não relacionadas a fogo.
 - Cobertura e Fogo têm 30 m; foram reamostrados para 20 m.
 - Unidade amostral = município (n ≤ 63); resultados descritivos, sem inferência causal.
-- A validação visual não mostrou associação clara entre rótulo e cobertura (p = 0,24 e 0,098) e foi amostrada sem
-  limiar de dNBR.
+- A validação visual não mostrou associação clara entre rótulo e cobertura (p = 0,24 e 0,098). Ela foi amostrada
+  na área cluster − MapBiomas, sem limiar de dNBR, e por isso não descreve Z2.
+- A origem do resumo "55% agrícola / 24% fogo real / 19% inconclusivo / 2% nuvem" (registrado em
+  `CONTEXTO_PROJETO.md`, 07/08) **não foi encontrada**. Nenhum arquivo de rótulos no Drive reproduz esses
+  números, nem por contagem, nem ponderado pela área da mancha, nem pela média por município, nem no subconjunto
+  com coordenadas. Os arquivos atuais dão 65/12/20/3 (92 pontos) e 64/10/22/3 (98 reclassificados). Não usar o
+  55/24/19/2 no texto.
 
 ### 3.7 Figuras e tabelas sugeridas
 | Peça | Arquivo | Uso |
@@ -204,7 +222,9 @@ Os rascunhos abaixo são descritivos e usam só os números acima. Frases interp
 | Tabela 2 | `criterio_recalculado_lado_a_lado.csv` | Revisão do critério (suplementar) |
 
 ### 3.8 O que **não** afirmar
-- Que o dNBR "detecta fogo que o MapBiomas não detecta" (Z2 inclui colheita).
+- Que o dNBR "detecta fogo que o MapBiomas não detecta" (Z2 pode incluir colheita; ver F10).
+- Que a validação visual mede Z2 (ela mediu cluster − MapBiomas).
+- O resumo 55/24/19/2 da validação visual (origem não encontrada).
 - Que um método é "mais preciso" (não há verdade de campo).
 - Relação causal entre cultura e fogo.
 - Os p-valores antigos da Tabela como "significância contra o MapBiomas".
@@ -212,6 +232,9 @@ Os rascunhos abaixo são descritivos e usam só os números acima. Frases interp
 ---
 
 ## Parte 4 — Pendências
+0. **Adendo 4:** a seção 10 do notebook (F2, F3, F7, F8, E2, F10, D4 com recorte e Pitangueiras recortada) precisa
+   rodar no Colab. Os resultados saem em `adendo4/RELATORIO_ADENDO4.md`. **E4 (Decreto SP 68.805/2024)** não foi
+   feito: falta a especificação da análise.
 1. **Edital da 9ª edição:** formato, limite de palavras e seções exigidas. Falta para ajustar o texto.
 2. **Decisão com a orientadora:** quanto espaço dar à revisão do critério (D4).
 3. **Revisar os rascunhos da Parte 3**, sobretudo os trechos marcados **[a discutir]**.

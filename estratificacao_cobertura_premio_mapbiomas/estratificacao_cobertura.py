@@ -1658,7 +1658,7 @@ with etapa_segura('5.2 Estatísticas por grupo e zona (unidade amostral = munic�
         pct, az = pct_por_grupo(tz_cen)
         B = pct.xs('B', level='zona')
         linhas, enr = [], []
-        for zona in [z for z in ['Z1', 'Z2', 'Z3', 'Z4', 'Z4∩Z1', 'Z4∩Z2', 'Z4∩Z3'] if z in pct.index.get_level_values('zona')]:
+        for zona in [z for z in ['Z1', 'Z2', 'Z3', 'Z4', 'Z4∩Z1', 'Z4∩Z2', 'Z4∩Z3', 'Z1∪Z3'] if z in pct.index.get_level_values('zona')]:
             P = pct.xs(zona, level='zona')
             P = P[az.xs(zona, level='zona').reindex(P.index) > 0]
             for g in pct.columns:
@@ -2263,3 +2263,456 @@ with etapa_segura('9. RELATORIO.md (gerado a partir das saídas em disco)'):
     (OUT / 'RELATORIO.md').write_text('\n'.join(R), encoding='utf-8')
     print('RELATORIO.md gravado em', OUT / 'RELATORIO.md')
 
+# %% [markdown]
+# ## 10. Adendo 4 — análises complementares
+# Nada das seções 0–9 é alterado: tudo vai para `adendo4/` e para `adendo4/RELATORIO_ADENDO4.md`.
+# - **F2** Polígono do cluster **recortado no município** = versão principal; sem recorte (retângulo do dNBR) só para
+#   reproduzir a Tabela. Vale para Recall, IoU e D4.
+# - **F3** Buffer de 0,5 km somado à sensibilidade (0,5 / 1 / 2 / 3 km).
+# - **F7** MapBiomas Fogo **Coleção 5**, agosto/2024, como referência alternativa.
+# - **F8** Limiar dNBR **0,10** nos 30 municípios originais (lado a lado com 0,27 no mesmo subconjunto).
+# - **E2** Composição de **Z1∪Z3** (= toda a área MapBiomas dentro do domínio do dNBR).
+# - **D4/FDR** p-valores do D4 com e sem recorte e testes de enriquecimento após Benjamini–Hochberg.
+# - **F10** Controle fenológico: dNBR jul→set/2023 (mesmo método do 08_11) em vegetação nativa sem fogo no MapBiomas.
+# - **Pitangueiras** com dNBR e cluster recortados: tabela própria.
+# - **E4** (Decreto SP 68.805/2024): não implementado — a análise pedida não foi especificada (ver relatório).
+
+# %%
+with etapa_segura('10.0 Adendo 4: preparação'):
+    A4 = OUT / 'adendo4'
+    for _s in ['', 'fogo_col5', 'fogo_2023', 'dnbr_2023', 'zonas']:
+        (A4 / _s).mkdir(parents=True, exist_ok=True)
+    BUFFERS_A4_KM = [0.5, 1, 2, 3]
+    # Fonte: toolkit oficial MapBiomas, github.com/mapbiomas/user-toolkit, data/collections-fire.js,
+    # 'mapbiomas-brazil' → 'collection-5' → 'monthly_burned' (lido em 27/11/2026). Conferido na 10.4.
+    ASSET_FOGO_COL5_MENSAL = 'projects/mapbiomas-public/assets/brazil/fire/collection5/mapbiomas_fire_collection5_monthly_burned_v1'
+    CODIGOS_NATIVA = [c for c, g in COD2GRUPO.items() if g == 'Vegetação nativa']
+    LABELS_30 = list(MUN.loc[MUN['grupo_amostra'] == '30 originais', 'label'])
+
+    def px_km2(label, perfil):
+        """Área do pixel em km² (nominal × fator de área igual; em grade geográfica já vem convertida)."""
+        nom = area_pixel_nominal_km2(perfil, geom_mun(label))
+        return nom if rasterio.crs.CRS.from_user_input(perfil['crs']).is_geographic else nom * fator_area_igual(geom_mun(label), perfil['crs'])
+
+    def linhas_composicao(label, cenario, zonas, cv, px):
+        rows = []
+        for z, m in zonas.items():
+            n_tot = int(m.sum())
+            if n_tot == 0:
+                rows.append({'label': label, 'versao_dnbr': 'original', 'cenario': cenario, 'zona': z,
+                             'classe_codigo': np.nan, 'classe_nome': '(zona vazia)', 'grupo': None, 'n_pixels': 0,
+                             'area_km2': 0.0, 'area_zona_km2': 0.0, 'pct_na_zona': np.nan})
+                continue
+            cont = np.bincount(cv[m].ravel(), minlength=256)
+            for cod in np.nonzero(cont)[0]:
+                rows.append({'label': label, 'versao_dnbr': 'original', 'cenario': cenario, 'zona': z,
+                             'classe_codigo': int(cod), 'classe_nome': COD2NOME.get(int(cod)),
+                             'grupo': COD2GRUPO.get(int(cod)), 'n_pixels': int(cont[cod]), 'area_km2': cont[cod] * px,
+                             'area_zona_km2': n_tot * px, 'pct_na_zona': 100 * cont[cod] / n_tot})
+        return rows
+
+    def bh_contagem(p):
+        q = fdr_bh(p)
+        return int(np.sum(np.asarray(p, float) < 0.05)), int(np.sum(q < 0.05)), int(np.isfinite(np.asarray(p, float)).sum())
+
+# %% [markdown]
+# ### 10.1 F2 + F3 — Recall e IoU cluster × MapBiomas (agosto/2024): recorte no município × sem recorte; 0,5/1/2/3 km
+# Mesma fórmula da Tabela (pixels MapBiomas de 20 m com centro no polígono; área vetorial do polígono no CRS UTM da
+# reconstrução D6). "sem_recorte" = retângulo do dNBR (a versão que reproduz a Tabela); "recorte_municipio" = principal.
+
+# %%
+ARQ_A4_RI = A4 / 'f2_f3_recall_iou_por_municipio.csv'
+with etapa_segura('10.1 F2+F3: Recall/IoU com e sem recorte, buffers 0,5–3 km'):
+    if not ARQ_A4_RI.exists() or 'a4_recall' in FORCAR:
+        linhas = []
+        for lab in LABELS_CLUSTER:
+            with item_seguro('A4_recall_iou', lab):
+                focos, _, _ = carregar_focos_cluster_ago24(lab)
+                eps, _ = eps_do_catalogo(lab)
+                utm = f'EPSG:{epsg_utm_sirgas2000(geom_mun(lab).centroid.x)}'
+                _, _, perfil = ler_dnbr(caminho_dnbr(lab))
+                mb, _ = mb_agosto_na_grade(lab, perfil)
+                pxn = area_pixel_nominal_km2(perfil, geom_mun(lab))
+                a_mb = mb.sum() * pxn
+                for versao, rec in [('sem_recorte', 'bbox_dnbr'), ('recorte_municipio', 'municipio')]:
+                    for km in BUFFERS_A4_KM:
+                        raio = eps * 1000 if km == 3 else km * 1000
+                        pol = poligono_cluster(focos, raio, utm, rec, lab)
+                        inter = (mb & mascara_poligono(pol, perfil, crs_geom=utm)).sum() * pxn
+                        a_pol = pol.area / 1e6
+                        linhas.append({'label': lab, 'versao_poligono': versao, 'buffer_km': km, 'area_poligono_km2': a_pol,
+                                       'area_mb_km2': a_mb, 'intersecao_km2': inter,
+                                       'recall_pct': 100 * inter / a_mb if a_mb > 0.001 else np.nan,
+                                       'iou': inter / (a_mb + a_pol - inter) if (a_mb + a_pol - inter) > 0 else np.nan,
+                                       'comp_mb_km2': a_pol - inter})
+        pd.DataFrame(linhas).to_csv(ARQ_A4_RI, index=False)
+    RI = pd.read_csv(ARQ_A4_RI)
+    RI_RES = RI.groupby(['versao_poligono', 'buffer_km']).agg(
+        n=('label', 'nunique'), recall_mediana_pct=('recall_pct', 'median'), iou_mediana=('iou', 'median'),
+        area_poligono_mediana_km2=('area_poligono_km2', 'median')).reset_index()
+    RI_RES.to_csv(A4 / 'f2_f3_resumo.csv', index=False)
+    print(RI_RES.round(4).to_string(index=False))
+
+# %% [markdown]
+# ### 10.2 F2 no D4 — permutação com o cluster recortado no município
+# Mesmo procedimento da 3.4 (mesma ordem, semente 42, 999 translações, grade de 100 m). Única diferença: o polígono
+# real e cada pseudo-polígono transladado são recortados pelo polígono do município antes de rasterizar. As
+# translações sorteadas são as mesmas (o recorte não consome números aleatórios).
+
+# %%
+ARQ_A4_D4 = A4 / 'd4_permutacao_cluster_recortado_x_mapbiomas.csv'
+with etapa_segura('10.2 F2: D4 com o cluster recortado no município'):
+    def permutacao_recortada(label, cache, referencia_bin):
+        """= permutacao_original (3.4) + recorte do polígono real e dos pseudo-polígonos pelo município."""
+        pontos_xy, eps_km, transform, crs_raster = cache['pontos_xy'], cache['eps_km'], cache['transform'], cache['crs_raster']
+        dnbr_bin_coarse, transform_coarse, fator = ld['gerar_grade_coarse'](referencia_bin, transform,
+                                                                            ORIG_D4['SCALE_PERMUTACAO_M'])
+        shape_coarse = dnbr_bin_coarse.shape
+        sub = gdf_sp_wgs84[gdf_sp_wgs84['_nome_norm'] == label.lower().replace('_', ' ')]
+        if sub.empty:
+            return None
+        municipio_geom = sub.to_crs(crs_raster).geometry.iloc[0]
+        minx, miny, maxx, maxy = municipio_geom.bounds
+        centroide = np.mean(pontos_xy, axis=0)
+        mask_real_coarse = ld['rasterizar_poligono'](cache['poligono_cluster'].intersection(municipio_geom),
+                                                     shape_coarse, transform_coarse)
+        iou_real_coarse = ld['calcular_iou'](mask_real_coarse, dnbr_bin_coarse)
+        pseudo_ious = []
+        for i in range(ORIG_D4['N_PERMUTACOES']):
+            tentativas, ponto_ok = 0, None
+            while tentativas < 200:
+                rx = np.random.uniform(minx, maxx)
+                ry = np.random.uniform(miny, maxy)
+                if municipio_geom.contains(shapely.geometry.Point(rx, ry)):
+                    ponto_ok = (rx, ry)
+                    break
+                tentativas += 1
+            if ponto_ok is None:
+                ponto_ok = tuple(centroide)
+            dx, dy = ponto_ok[0] - centroide[0], ponto_ok[1] - centroide[1]
+            pseudo = ld['construir_poligono_cluster']([(x + dx, y + dy) for x, y in pontos_xy], eps_km).intersection(municipio_geom)
+            pseudo_ious.append(ld['calcular_iou'](ld['rasterizar_poligono'](pseudo, shape_coarse, transform_coarse),
+                                                  dnbr_bin_coarse))
+        pv = np.array(pseudo_ious, dtype=float)
+        pv = pv[~np.isnan(pv)]
+        p = float(np.mean(pv >= iou_real_coarse)) if len(pv) and not np.isnan(iou_real_coarse) else np.nan
+        return {'iou_real_grade_coarse': iou_real_coarse, 'p_valor': p}
+
+    if not ARQ_A4_D4.exists() or 'a4_d4' in FORCAR:
+        linhas = []
+        for grupo, arq_t2 in GRUPOS_D4:
+            t2 = ler_csv(achar(arq_t2))
+            np.random.seed(ORIG_D4['SEMENTE'])
+            for lab in t2['municipio']:
+                with item_seguro('A4_D4_recorte', lab):
+                    if lab not in CACHE_D4:
+                        CACHE_D4[lab] = preparar_cidade_d4(lab)
+                    c = CACHE_D4[lab]
+                    perfil_c = {'height': c['shape'][0], 'width': c['shape'][1], 'transform': c['transform'], 'crs': c['crs_raster']}
+                    mb_bin, _ = mb_agosto_na_grade(lab, perfil_c)
+                    r = permutacao_recortada(lab, c, mb_bin)
+                    linhas.append({'grupo': grupo, 'label': lab, 'p_cluster_recortado_x_mapbiomas': r['p_valor'] if r else np.nan,
+                                   'iou_grade_100m': r['iou_real_grade_coarse'] if r else np.nan})
+                    print(f"  {lab:28s} p_MB(recorte)={linhas[-1]['p_cluster_recortado_x_mapbiomas']:.4f}")
+        pd.DataFrame(linhas).to_csv(ARQ_A4_D4, index=False)
+
+# %% [markdown]
+# ### 10.3 D4 e enriquecimento após correção de Benjamini–Hochberg (FDR)
+
+# %%
+ARQ_A4_FDR = A4 / 'fdr_resumo.csv'
+with etapa_segura('10.3 D4 e enriquecimento após FDR (Benjamini–Hochberg)'):
+    lin = []
+    if ARQ_D4.exists():
+        _p = pd.read_csv(ARQ_D4)['p_cluster_x_mapbiomas']
+        a, b, n = bh_contagem(_p)
+        lin.append({'teste': 'D4 p cluster × MapBiomas — sem recorte (reproduz a Tabela)', 'n_testes': n, 'p<0,05': a, 'q_BH<0,05': b})
+    if ARQ_A4_D4.exists():
+        _p = pd.read_csv(ARQ_A4_D4)['p_cluster_recortado_x_mapbiomas']
+        a, b, n = bh_contagem(_p)
+        lin.append({'teste': 'D4 p cluster × MapBiomas — recortado no município (principal F2)', 'n_testes': n, 'p<0,05': a, 'q_BH<0,05': b})
+    _r = pd.read_csv(OUT / 'resumo_enriquecimento.csv')
+    for cen, g in _r.groupby('cenario'):
+        lin.append({'teste': f'Wilcoxon de enriquecimento — {cen} (todos os grupos × zonas; BH dentro do cenário)',
+                    'n_testes': int(g['p_wilcoxon'].notna().sum()), 'p<0,05': int((g['p_wilcoxon'] < 0.05).sum()),
+                    'q_BH<0,05': int((g['p_fdr_bh'] < 0.05).sum())})
+        g4 = g[g['zona'].isin(['Z1', 'Z2', 'Z3', 'Z4'])]
+        lin.append({'teste': f'  idem, só Z1–Z4 — {cen}', 'n_testes': int(g4['p_wilcoxon'].notna().sum()),
+                    'p<0,05': int((g4['p_wilcoxon'] < 0.05).sum()), 'q_BH<0,05': int((fdr_bh(g4['p_wilcoxon']) < 0.05).sum())})
+    FDR = pd.DataFrame(lin)
+    FDR.to_csv(ARQ_A4_FDR, index=False)
+    print(FDR.to_string(index=False))
+
+# %% [markdown]
+# ### 10.4 F7 (Coleção 5) e F10 (fenologia) — exportações do Earth Engine
+# Na grade de cada dNBR original: Fogo **Coleção 5** mensal 2024; Fogo **Coleção 4** mensal **2023**; **dNBR
+# jul→set/2023** com a mesma réplica do 08_11 (S2 SR harmonizado, medianas, B8/B12, fallback de nuvem 20→80%, cobertura
+# ≥ 50%), só com as datas trocadas para 2023.
+
+# %%
+ARQ_A4_D23 = A4 / 'dnbr_2023' / 'datas_dnbr_2023.csv'
+with etapa_segura('10.4 F7/F10: exportações do Earth Engine (Col. 5 2024, Fogo 2023, dNBR 2023)'):
+    assert GEE_OK, 'Earth Engine indisponível nesta execução (ver seção 0.2); esta etapa depende dele.'
+    IMG_FOGO5 = ee.Image(ASSET_FOGO_COL5_MENSAL)
+    _b5 = _banda_do_ano(IMG_FOGO5.bandNames().getInfo(), 2024, '')
+    _b23 = _banda_do_ano(BANDAS_FOGO_DISP, 2023, '')
+    IMG_F5 = IMG_FOGO5.select([_b5], ['mes_2024']).unmask(0).toUint8()
+    IMG_F23 = IMG_FOGO_ASSET.select([_b23], ['mes_2023']).unmask(0).toUint8()
+    registrar_decisao('A4_assets', f'F7: {ASSET_FOGO_COL5_MENSAL} banda {_b5}; F10: {ASSET_FOGO_COL4_MENSAL} banda {_b23}.')
+
+    def replicar_dnbr_janela(g, pre, pos):
+        """= replicar_dnbr (4.3) com as janelas pré/pós como parâmetro."""
+        for lim in NIVEIS_NUVEM_FALLBACK:
+            antes = S2.filterBounds(g).filterDate(*pre).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', lim))
+            depois = S2.filterBounds(g).filterDate(*pos).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', lim))
+            if antes.size().getInfo() == 0 or depois.size().getInfo() == 0:
+                continue
+            dnbr = (antes.median().normalizedDifference(['B8', 'B12'])
+                    .subtract(depois.median().normalizedDifference(['B8', 'B12'])).rename('dNBR').clip(g).toFloat())
+            frac = dnbr.mask().rename('dNBR').reduceRegion(ee.Reducer.mean(), g, 100, maxPixels=1e9,
+                                                             bestEffort=True).getInfo().get('dNBR')
+            cob = 0.0 if frac is None else 100 * float(frac)
+            if cob >= COBERTURA_MINIMA_PCT:
+                return dnbr, antes, depois, lim, cob
+        return None
+
+    datas23 = []
+    for lab in LABELS:
+        with item_seguro('A4_export', lab):
+            _, _, perfil = ler_dnbr(caminho_dnbr(lab))
+            f5 = A4 / 'fogo_col5' / f'fogo_col5_mensal_2024_{lab}.tif'
+            if not f5.exists():
+                salvar_tif(f5, compute_pixels_grade(IMG_F5, perfil, 'uint8'), perfil, dtype='uint8', nodata=None)
+            f23 = A4 / 'fogo_2023' / f'fogo_col4_mensal_2023_{lab}.tif'
+            if not f23.exists():
+                salvar_tif(f23, compute_pixels_grade(IMG_F23, perfil, 'uint8'), perfil, dtype='uint8', nodata=None)
+            d23 = A4 / 'dnbr_2023' / f'dNBR_2023_{lab}.tif'
+            if not d23.exists():
+                g = ee.Geometry(mapping(geom_mun(lab)))
+                r = replicar_dnbr_janela(g, ('2023-07-01', '2023-08-01'), ('2023-09-01', '2023-10-01'))
+                if r is None:
+                    raise RuntimeError('réplica do dNBR 2023 sem cena válida (fallback até 80%)')
+                dnbr_ee, antes, depois, lim, cob = r
+                img = dnbr_ee.unmask(NO_DATA_DNBR, sameFootprint=False)
+                salvar_tif(d23, compute_pixels_grade(img, perfil, 'float32')[0], perfil, dtype='float32', nodata=NO_DATA_DNBR)
+                datas23.append({'label': lab, 'nuvem_max_pct_usada': lim, 'cobertura_valida_pct': cob,
+                                'datas_pre': ';'.join(map(str, _datas(antes))), 'datas_pos': ';'.join(map(str, _datas(depois)))})
+            print(f'  ok {lab}')
+    if datas23:
+        _ant = pd.read_csv(ARQ_A4_D23) if ARQ_A4_D23.exists() else pd.DataFrame()
+        pd.concat([_ant, pd.DataFrame(datas23)]).drop_duplicates('label', keep='last').to_csv(ARQ_A4_D23, index=False)
+
+# %% [markdown]
+# ### 10.5 F7, F8 e E2 — composição e enriquecimento por cenário
+# - **F7** `sens_col5_agosto`: Z1–Z3 com o MapBiomas Fogo Coleção 5 (agosto/2024) no lugar da Coleção 4 (63 municípios).
+# - **F8** `limiar_010_30orig` e `limiar_027_30orig`: dNBR ≥ 0,10 e ≥ 0,27 nos 30 originais (meses D5, Cobertura 2024).
+# - **E2** zona **Z1∪Z3** (toda a área MapBiomas no domínio do dNBR) em todos os cenários.
+
+# %%
+ARQ_A4_TZ = A4 / 'tabela_zonas_adendo4.csv'
+with etapa_segura('10.5 F7/F8/E2: composição e enriquecimento'):
+    partes = []
+    for lab in LABELS:
+        arq = A4 / 'zonas' / f'{lab}.csv'
+        if arq.exists() and 'a4_zonas' not in FORCAR:
+            partes.append(pd.read_csv(arq))
+            continue
+        with item_seguro('A4_zonas', lab):
+            dn, val, perfil = ler_dnbr(caminho_dnbr(lab))
+            mun = mascara_poligono(geom_mun(lab), perfil)
+            px = px_km2(lab, perfil)
+            dom = mun & val
+            cv = ler_banda(arq_cob(lab, 'original'), 2)
+            rows = []
+            f5 = A4 / 'fogo_col5' / f'fogo_col5_mensal_2024_{lab}.tif'
+            if f5.exists():
+                d = (dn >= LIMIAR_DNBR) & val
+                mb5 = ler_banda(f5) == 8
+                rows += linhas_composicao(lab, 'sens_col5_agosto', {'B': mun, 'Z1': d & mb5 & dom, 'Z2': d & ~mb5 & dom,
+                                                                    'Z3': ~d & mb5 & dom, 'Z1∪Z3': mb5 & dom}, cv, px)
+                mb4, _ = mb_agosto_na_grade(lab, perfil)
+                rows.append({'label': lab, 'versao_dnbr': 'original', 'cenario': 'comparacao_col5_col4', 'zona': 'area_agosto',
+                             'classe_codigo': np.nan, 'classe_nome': 'col4', 'grupo': None, 'n_pixels': int((mb4 & mun).sum()),
+                             'area_km2': (mb4 & mun).sum() * px, 'area_zona_km2': (mb5 & mun).sum() * px, 'pct_na_zona': np.nan})
+            if lab in LABELS_30 and lab in MESES_D5:
+                mb = np.isin(ler_banda(arq_fogo(lab, 'original')), MESES_D5[lab])
+                for lim, nome in [(0.10, 'limiar_010_30orig'), (0.27, 'limiar_027_30orig')]:
+                    d = (dn >= lim) & val
+                    rows += linhas_composicao(lab, nome, {'B': mun, 'Z1': d & mb & dom, 'Z2': d & ~mb & dom,
+                                                          'Z3': ~d & mb & dom, 'Z1∪Z3': mb & dom}, cv, px)
+            out = pd.DataFrame(rows)
+            out.to_csv(arq, index=False)
+            partes.append(out)
+    TZ4 = pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
+    # E2 nos cenários da seção 5: Z1∪Z3 = Z1 + Z3 (mesmas classes, mesmas áreas)
+    _tz = pd.read_csv(OUT / 'tabela_zonas_por_municipio.csv')
+    _tz = _tz[(_tz['label'] != 'Pitangueiras') | (_tz['versao_dnbr'] == 'original')]
+    _u = _tz[_tz['zona'].isin(['Z1', 'Z3'])]
+    _az = _u.groupby(['label', 'cenario', 'zona'])['area_zona_km2'].first().groupby(['label', 'cenario']).sum().rename('area_zona_km2')
+    _u = (_u.dropna(subset=['classe_codigo']).groupby(['label', 'cenario', 'classe_codigo', 'classe_nome', 'grupo'], dropna=False)
+          [['area_km2', 'n_pixels']].sum().reset_index().merge(_az.reset_index(), on=['label', 'cenario']))
+    _u['zona'], _u['versao_dnbr'] = 'Z1∪Z3', 'original'
+    _u['pct_na_zona'] = 100 * _u['area_km2'] / _u['area_zona_km2']
+    TZ_E2 = pd.concat([_tz[_tz['zona'] == 'B'], _u], ignore_index=True)
+    pd.concat([TZ4, TZ_E2], ignore_index=True).to_csv(ARQ_A4_TZ, index=False)
+
+    RES4 = []
+    for cen in ['sens_col5_agosto', 'limiar_010_30orig', 'limiar_027_30orig']:
+        sub = TZ4[TZ4['cenario'] == cen] if len(TZ4) else TZ4
+        if len(sub):
+            RES4.append(resumo_enriquecimento(sub, cen)[0])
+    for cen in ['principal', 'sens_mb_agosto', 'sens_cobertura_2023']:
+        RES4.append(resumo_enriquecimento(TZ_E2[TZ_E2['cenario'] == cen], f'E2_{cen}')[0])
+    RES4 = pd.concat(RES4, ignore_index=True)
+    RES4.to_csv(A4 / 'resumo_enriquecimento_adendo4.csv', index=False)
+    # composição agregada (soma das áreas) por cenário e zona
+    _todas = pd.concat([TZ4[TZ4['cenario'] != 'comparacao_col5_col4'] if len(TZ4) else TZ4,
+                        TZ_E2.assign(cenario='E2_' + TZ_E2['cenario'])], ignore_index=True).dropna(subset=['grupo'])
+    COMP4 = (_todas.groupby(['cenario', 'zona', 'grupo'])['area_km2'].sum()
+             / _todas.groupby(['cenario', 'zona'])['area_km2'].sum() * 100).rename('pct_agregado').reset_index()
+    COMP4.to_csv(A4 / 'composicao_agregada_adendo4.csv', index=False)
+    if len(TZ4):
+        _c = TZ4[TZ4['cenario'] == 'comparacao_col5_col4']
+        COL5 = pd.DataFrame({'label': _c['label'], 'area_col4_ago_km2': _c['area_km2'], 'area_col5_ago_km2': _c['area_zona_km2']})
+        COL5['dif_pct'] = 100 * (COL5['area_col5_ago_km2'] - COL5['area_col4_ago_km2']) / COL5['area_col4_ago_km2'].replace(0, np.nan)
+        COL5.to_csv(A4 / 'f7_area_col5_x_col4_agosto.csv', index=False)
+    print(RES4[RES4['zona'].isin(['Z1', 'Z2', 'Z3', 'Z1∪Z3'])][['cenario', 'zona', 'grupo', 'n_municipios', 'mediana_razao',
+                                                                 'ic95_razao_inf', 'ic95_razao_sup', 'p_fdr_bh']].round(3).to_string(index=False))
+
+# %% [markdown]
+# ### 10.6 F10 — controle fenológico (vegetação nativa sem fogo no MapBiomas)
+# Por município: pixels de **vegetação nativa** (Cobertura do ano) **sem fogo no MapBiomas Fogo em jul–set** do ano,
+# com dNBR válido. Fração com **dNBR ≥ 0,27**: 2023 (dNBR jul→set/2023, Cobertura 2023, Fogo 2023) e 2024 (dNBR
+# original, Cobertura 2024, Fogo 2024). Comparação: % de vegetação nativa em Z2/2024 (cenário principal).
+
+# %%
+ARQ_A4_F10 = A4 / 'f10_controle_fenologico_por_municipio.csv'
+with etapa_segura('10.6 F10: controle fenológico 2023 × 2024'):
+    linhas = []
+    for lab in LABELS:
+        with item_seguro('A4_F10', lab):
+            dn24, val24, perfil = ler_dnbr(caminho_dnbr(lab))
+            mun = mascara_poligono(geom_mun(lab), perfil)
+            px = px_km2(lab, perfil)
+            cob23, cob24 = ler_banda(arq_cob(lab, 'original'), 1), ler_banda(arq_cob(lab, 'original'), 2)
+            lin = {'label': lab}
+            sel24 = mun & np.isin(cob24, CODIGOS_NATIVA) & ~np.isin(ler_banda(arq_fogo(lab, 'original')), [7, 8, 9]) & val24
+            lin.update({'px_nativa_sem_fogo_2024': int(sel24.sum()), 'px_dnbr027_2024': int((sel24 & (dn24 >= LIMIAR_DNBR)).sum())})
+            d23 = A4 / 'dnbr_2023' / f'dNBR_2023_{lab}.tif'
+            f23 = A4 / 'fogo_2023' / f'fogo_col4_mensal_2023_{lab}.tif'
+            if d23.exists() and f23.exists():
+                dn23, val23, _ = ler_dnbr(d23)
+                sel23 = mun & np.isin(cob23, CODIGOS_NATIVA) & ~np.isin(ler_banda(f23), [7, 8, 9]) & val23
+                lin.update({'px_nativa_sem_fogo_2023': int(sel23.sum()), 'px_dnbr027_2023': int((sel23 & (dn23 >= LIMIAR_DNBR)).sum())})
+            lin['area_pixel_km2'] = px
+            linhas.append(lin)
+    F10 = pd.DataFrame(linhas)
+    for a in ('2023', '2024'):
+        if f'px_nativa_sem_fogo_{a}' in F10:
+            F10[f'frac_dnbr027_{a}_pct'] = 100 * F10[f'px_dnbr027_{a}'] / F10[f'px_nativa_sem_fogo_{a}'].replace(0, np.nan)
+    _tz = pd.read_csv(OUT / 'tabela_zonas_por_municipio.csv')
+    _z2 = _tz[(_tz['cenario'] == 'principal') & (_tz['zona'] == 'Z2') & ((_tz['label'] != 'Pitangueiras') | (_tz['versao_dnbr'] == 'original'))]
+    _nat = _z2[_z2['grupo'] == 'Vegetação nativa'].groupby('label')['area_km2'].sum()
+    _az = _z2.groupby('label')['area_zona_km2'].first()
+    F10 = F10.merge((100 * _nat / _az).rename('pct_nativa_em_Z2_2024').reset_index(), on='label', how='left')
+    F10.to_csv(ARQ_A4_F10, index=False)
+    F10_RES = []
+    for a in ('2023', '2024'):
+        if f'frac_dnbr027_{a}_pct' in F10:
+            F10_RES.append({'ano': a, 'n_municipios': int(F10[f'frac_dnbr027_{a}_pct'].notna().sum()),
+                            'mediana_entre_municipios_pct': float(F10[f'frac_dnbr027_{a}_pct'].median()),
+                            'agregado_pct': float(100 * F10[f'px_dnbr027_{a}'].sum() / F10[f'px_nativa_sem_fogo_{a}'].sum()),
+                            'area_nativa_sem_fogo_km2': float((F10[f'px_nativa_sem_fogo_{a}'] * F10['area_pixel_km2']).sum())})
+    F10_RES.append({'ano': 'Z2/2024 (% de nativa na zona só-dNBR)', 'n_municipios': int(F10['pct_nativa_em_Z2_2024'].notna().sum()),
+                    'mediana_entre_municipios_pct': float(F10['pct_nativa_em_Z2_2024'].median()),
+                    'agregado_pct': float(100 * _nat.sum() / _az.sum()), 'area_nativa_sem_fogo_km2': np.nan})
+    F10_RES = pd.DataFrame(F10_RES)
+    F10_RES.to_csv(A4 / 'f10_resumo.csv', index=False)
+    print(F10_RES.round(3).to_string(index=False))
+
+# %% [markdown]
+# ### 10.7 Pitangueiras com dNBR e cluster recortados no município
+# Três versões: **Tabela** (dNBR antigo inteiro, cluster no retângulo do dNBR), **dNBR antigo recortado** e **dNBR padrão
+# (D7)**, as duas últimas com o cluster recortado no município. MapBiomas Fogo agosto/2024 (o da Tabela).
+
+# %%
+ARQ_A4_PIT = A4 / 'pitangueiras_metricas_recortadas.csv'
+with etapa_segura('10.7 Pitangueiras: métricas com dNBR e cluster recortados'):
+    lab = 'Pitangueiras'
+    focos, _, _ = carregar_focos_cluster_ago24(lab)
+    eps, _ = eps_do_catalogo(lab)
+    utm = f'EPSG:{epsg_utm_sirgas2000(geom_mun(lab).centroid.x)}'
+    linhas = []
+    for versao, versao_dnbr, rec, recortar_dnbr in [('Tabela (sem recorte)', 'original', 'bbox_dnbr', False),
+                                                    ('dNBR antigo recortado', 'original', 'municipio', True),
+                                                    ('dNBR padrão (D7)', 'padrao', 'municipio', True)]:
+        with item_seguro('A4_pitangueiras', versao):
+            dn, val, perfil = ler_dnbr(caminho_dnbr(lab, versao_dnbr))
+            mun = mascara_poligono(geom_mun(lab), perfil)
+            pxn = area_pixel_nominal_km2(perfil, geom_mun(lab))
+            area_dom = (val & mun) if recortar_dnbr else val
+            d = (dn >= LIMIAR_DNBR) & area_dom
+            mb, _ = mb_agosto_na_grade(lab, perfil)
+            pol = poligono_cluster(focos, eps * 1000, utm, rec, lab)
+            cm = mascara_poligono(pol, perfil, crs_geom=utm)
+            a_mb, a_pol, a_d = mb.sum() * pxn, pol.area / 1e6, d.sum() * pxn
+            inter = (mb & cm).sum() * pxn
+            mbm = np.isin(ler_banda(arq_fogo(lab, versao_dnbr)), MESES_D5.get(lab, [8])) & mun if arq_fogo(lab, versao_dnbr).exists() else None
+            linhas.append({'versao': versao, 'area_mapbiomas_ago_km2': a_mb, 'area_dnbr027_km2': a_d,
+                           'area_cluster_km2': a_pol, 'iou_cluster_x_mb': inter / (a_mb + a_pol - inter),
+                           'recall_pct': 100 * inter / a_mb if a_mb else np.nan, 'comp_mb_km2': a_pol - inter,
+                           'iou_dnbr_x_mb_ago': (d & mb).sum() / (d | mb).sum() if (d | mb).any() else np.nan,
+                           'iou_dnbr_x_mb_meses_d5': ((d & mbm).sum() / (d | mbm).sum()) if mbm is not None else np.nan})
+    PIT = pd.DataFrame(linhas)
+    _tz = pd.read_csv(OUT / 'tabela_zonas_por_municipio.csv')
+    _p = _tz[(_tz['label'] == lab) & (_tz['cenario'] == 'principal')].dropna(subset=['grupo'])
+    _pct = (_p.groupby(['versao_dnbr', 'zona', 'grupo'])['area_km2'].sum() / _p.groupby(['versao_dnbr', 'zona'])['area_km2'].sum() * 100)
+    _pct.rename('pct').reset_index().to_csv(A4 / 'pitangueiras_composicao_zonas.csv', index=False)
+    PIT.to_csv(ARQ_A4_PIT, index=False)
+    print(PIT.round(4).to_string(index=False))
+
+# %% [markdown]
+# ### 10.8 RELATORIO_ADENDO4.md
+
+# %%
+with etapa_segura('10.8 RELATORIO_ADENDO4.md'):
+    R4 = ['# Adendo 4 — análises complementares\n',
+          f'Gerado em {dt.datetime.now():%d/%m/%Y %H:%M}. Arquivos em `adendo4/`. Seções 0–9 inalteradas.\n']
+    _st = {k: v for k, v in STATUS.items() if k.startswith('10.')}
+    R4.append('## Status\n' + md_tabela(pd.DataFrame([{'etapa': k, 'status': v['status'], 'detalhe': v['detalhe']}
+                                                       for k, v in _st.items()]), 1))
+    R4.append(secao('F2 + F3 — Recall e IoU cluster × MapBiomas (medianas entre municípios)',
+                    lambda: md_tabela(pd.read_csv(A4 / 'f2_f3_resumo.csv'), 3)
+                    + '"recorte_municipio" = principal (F2); "sem_recorte" = retângulo do dNBR, reproduz a Tabela.\n'))
+    R4.append(secao('D4 e enriquecimento após Benjamini–Hochberg', lambda: md_tabela(pd.read_csv(ARQ_A4_FDR), 0)))
+
+    def _s_d4rec():
+        a = pd.read_csv(ARQ_D4)[['label', 'p_cluster_x_mapbiomas']]
+        b = pd.read_csv(ARQ_A4_D4)[['label', 'p_cluster_recortado_x_mapbiomas']]
+        m = a.merge(b, on='label')
+        m['q_sem_recorte'], m['q_recortado'] = fdr_bh(m['p_cluster_x_mapbiomas']), fdr_bh(m['p_cluster_recortado_x_mapbiomas'])
+        return md_tabela(m.sort_values('p_cluster_recortado_x_mapbiomas').head(15), 4) + '(15 menores p; tabela completa em `adendo4/`)\n'
+    R4.append(secao('D4 por município — sem recorte × recortado', _s_d4rec))
+    R4.append(secao('F7 — área queimada em agosto, Coleção 5 × Coleção 4', lambda: md_tabela(
+        pd.read_csv(A4 / 'f7_area_col5_x_col4_agosto.csv').describe().loc[['count', '50%', 'min', 'max']].reset_index(), 3)))
+
+    def _s_enr4():
+        r = pd.read_csv(A4 / 'resumo_enriquecimento_adendo4.csv')
+        r = r[r['zona'].isin(['Z1', 'Z2', 'Z3', 'Z1∪Z3']) & r['grupo'].isin(['Cana-de-açúcar', 'Vegetação nativa', 'Pastagem',
+                                                                           'Outras lavouras temporárias'])]
+        return md_tabela(r[['cenario', 'zona', 'grupo', 'n_municipios', 'mediana_razao', 'ic95_razao_inf', 'ic95_razao_sup',
+                            'p_wilcoxon', 'p_fdr_bh']], 3) + 'Todos os grupos em `adendo4/resumo_enriquecimento_adendo4.csv`.\n'
+    R4.append(secao('F7 / F8 / E2 — enriquecimento (grupos principais)', _s_enr4))
+    R4.append(secao('F7 / F8 / E2 — composição agregada (% da área da zona)', lambda: md_tabela(
+        pd.read_csv(A4 / 'composicao_agregada_adendo4.csv').pivot_table(index=['cenario', 'zona'], columns='grupo',
+                                                                         values='pct_agregado').reset_index(), 1)))
+    R4.append(secao('F10 — controle fenológico', lambda: md_tabela(pd.read_csv(A4 / 'f10_resumo.csv'), 3)
+                    + 'Fração dos pixels de vegetação nativa **sem fogo no MapBiomas (jul–set)** com dNBR ≥ 0,27. '
+                      'A última linha é a % de vegetação nativa dentro de Z2/2024 (cenário principal).\n'))
+    R4.append(secao('Pitangueiras — métricas com dNBR e cluster recortados',
+                    lambda: md_tabela(pd.read_csv(ARQ_A4_PIT), 3)))
+    R4.append('## E4 — Decreto SP 68.805/2024\nNão executado: a análise pedida para o decreto não foi especificada nesta '
+              'sessão. Nada foi feito no lugar.\n')
+    gravar_insumos()
+    (A4 / 'RELATORIO_ADENDO4.md').write_text('\n'.join(R4), encoding='utf-8')
+    print('RELATORIO_ADENDO4.md gravado em', A4)
