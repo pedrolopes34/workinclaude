@@ -321,7 +321,7 @@ def registrar_decisao(chave, texto):
 # SEGUE. Nada é inventado: o que não rodou aparece como "não executada" no RELATORIO.md, com o motivo.
 import traceback
 ARQ_STATUS, ARQ_ERROS = SUB['07_checagens'] / 'status_etapas.csv', SUB['07_checagens'] / 'erros.log'
-STATUS = (pd.read_csv(ARQ_STATUS, index_col=0).to_dict('index') if ARQ_STATUS.exists() else {})
+STATUS = {}   # status desta execução (etapas já gravadas antes também rodam e são registradas de novo)
 AVISOS = {}
 # Avisos valem para a execução em que foram gerados: os de rodadas anteriores saem do arquivo de decisões.
 if ARQ_DEC.exists():
@@ -933,9 +933,13 @@ def gerar_grade_coarse(mascara_fina, transform, scale_m):
                 CONFERENCIA_D4[nome_nb] = 'notebook não encontrado no Drive'
                 continue
             salvar_codigo_relevante(cam, SUB['03_permutacao'] / f'codigo_relevante_{nome_nb[:5]}.py')
-            defs = {no.name: ast.get_source_segment(src, no) for _, src, arv in _blocos_codigo(cam)
-                    for no in ast.walk(arv) if isinstance(no, ast.FunctionDef)}
-            iguais = [n for n, f in _fontes.items() if defs.get(n) == f]
+            # o notebook original redefine algumas funções em células diferentes: vale se QUALQUER definição for igual
+            defs = {}
+            for _, src, arv in _blocos_codigo(cam):
+                for no in ast.walk(arv):
+                    if isinstance(no, ast.FunctionDef):
+                        defs.setdefault(no.name, set()).add(ast.get_source_segment(src, no))
+            iguais = [n for n, f in _fontes.items() if f in defs.get(n, set())]
             CONFERENCIA_D4[nome_nb] = f'{len(iguais)}/{len(_fontes)} funções idênticas ao original'
     registrar_decisao('D4_codigo', f'Funções originais embutidas sem alteração; conferência: {CONFERENCIA_D4}.')
     if any(f'{len(_fontes)}/{len(_fontes)}' not in str(v) for v in CONFERENCIA_D4.values()):
