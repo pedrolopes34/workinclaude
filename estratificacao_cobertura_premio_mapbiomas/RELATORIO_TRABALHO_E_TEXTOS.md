@@ -8,7 +8,8 @@ enquadramento de **complementaridade entre métodos**.
 arredondamento de memória:
 - `RELATORIO.md` (análise principal, execução de 27/11/2026);
 - `adendo4/RELATORIO_ADENDO4.md` (análises complementares, 27/11/2026 23:48);
-- `e4_decreto_68805/RELATORIO_E4.md` (Decreto SP 68.805/2024, 28/11/2026 00:05).
+- `e4_decreto_68805/RELATORIO_E4.md` (Decreto SP 68.805/2024, 28/11/2026 00:05);
+- `adendo5/RELATORIO_ADENDO5.md` (F11–F15, 28/11/2026 01:07).
 
 Cenário principal salvo indicação. Trechos interpretativos aparecem marcados como **[a discutir]**, para decidir com a
 orientadora.
@@ -165,6 +166,10 @@ deve dizer qual dos dois está reportando.
   não foi alterada.
 - Como nenhum p sobrevive ao FDR, quem sustenta o critério recalculado é o **Recall ≥ 50%**, não o teste de
   permutação.
+- **Recall só com área MapBiomas mínima (F14):** com a exigência de pelo menos 16 pixels de 30 m (1,44 ha) de
+  MapBiomas, dois municípios com agrupamento ficam com Recall "não avaliável": Lucélia (0,0012 km²) e Adamantina
+  (0,0108 km²). Só Lucélia muda de classificação, porque seu Recall de 100% vinha de uma área minúscula. Os positivos
+  passam de **36 para 35** no critério antigo e de **28 para 27** no recalculado.
 
 ### 2.7 Controle fenológico (F10) — quanto do "só dNBR" pode não ser fogo
 F10 mede a fração dos pixels de vegetação nativa **sem fogo no MapBiomas (jul–set)** que passam do limiar 0,27 entre
@@ -177,8 +182,8 @@ julho e setembro.
 
 - Em 2023, a mudança espectral "sem fogo" na vegetação nativa é pequena: cerca de 2,5% passam do limiar. Esse é o
   ruído fenológico esperado entre julho e setembro.
-- Em 2024 a fração é quatro a seis vezes maior. **[a discutir]** Isso pode ser fogo que o MapBiomas não mapeou,
-  estresse da seca extrema de 2024, ou as duas coisas. Este dado sozinho não separa as causas.
+- Em 2024 a fração é quatro a seis vezes maior. Pode ser fogo que o MapBiomas não mapeou, estresse da seca extrema
+  de 2024, ou as duas coisas. As seções 2.11 e 2.12 (F11 e F12) testam essas duas explicações.
 
 ### 2.8 Pitangueiras com dNBR e agrupamento recortados
 
@@ -257,9 +262,85 @@ Entre os 52 municípios com agrupamento, **nenhuma métrica separa** os do decre
 - Nenhuma das 36 comparações de razão entre os grupos sobrevive ao FDR (q = 1,0 em todas). A nativa em Z4 tem
   p = 0,037 sem correção, o que é só um indício.
 
-**Observação sobre Lucélia (no decreto).** Na Tabela Final, a coluna "Motivo" diz "recall<50%", mas o Recall
-calculado pelos mesmos arquivos da Tabela é 100% (p = 0,064). Pelo critério antigo, Lucélia seria positiva. A
-análise usa o valor calculado (14/19). A planilha não foi alterada; vale conferir essa linha.
+**f) Volume de focos × agrupamento (F15).** O decreto acompanha o **volume de focos**, não o agrupamento em si.
+- O menor número de focos em agosto entre os 19 do decreto é **8** (Alumínio). Os 11 sem agrupamento têm de 0 a 6
+  focos.
+
+| Variável | Decreto (sim / não) | Fora (sim / não) | Fisher p |
+|---|---|---|---|
+| Tem agrupamento | 19 / 0 | 33 / 11 | 0,025 |
+| 8 focos ou mais em ago/24 | 19 / 0 | 28 / 16 | **0,0014** |
+| Tem agrupamento, só entre os com 8 focos ou mais | 19 / 0 | 28 / 0 | 1,0 |
+
+- Todos os 47 municípios com 8 focos ou mais formaram agrupamento. Com o mesmo volume de focos, o agrupamento não
+  acrescenta nada para separar o decreto.
+
+**g) Lucélia.** A coluna "Motivo" da Tabela Final diz "recall<50%", mas o Recall calculado é 100%. O F14 explica a
+diferença: a área MapBiomas de Lucélia é de 0,0012 km² (cerca de 3 pixels), pequena demais para o Recall ser
+avaliado. Com o F14, Lucélia deixa de ser positiva, e o critério antigo fica em 13/19 no decreto, como na planilha.
+
+### 2.11 Tamanho das manchas em vegetação nativa (F11, 2024)
+Manchas = componentes conexos (8-vizinhança) de cada zona dentro da vegetação nativa, nos 63 municípios. 0,54 ha e
+1,4 ha são as áreas mínimas do MapBiomas Fogo Coleção 4.
+
+| Zona | Nº de manchas | Área total (ha) | Mancha mediana (ha) | % da área em manchas < 0,54 ha | % da área em manchas < 1,4 ha | % da área em manchas > 100 ha |
+|---|---|---|---|---|---|---|
+| Z1 (dNBR e MapBiomas) | 11.578 | 19.920 | 0,16 | 6,4% | 12,8% | 27,6% |
+| Z2 (só dNBR) | 74.846 | 118.075 | 0,08 | **6,2%** | **9,9%** | **65,2%** |
+| Z3 (só MapBiomas) | 9.630 | 4.522 | 0,08 | 21,8% | 37,3% | 15,7% |
+
+- A maior parte das manchas de Z2 é pequena (87,6% abaixo de 0,54 ha), mas elas somam pouca área. **65% da área de
+  Z2 em nativa está em 81 manchas com mais de 100 ha.**
+- Contando a mancha da zona inteira (todas as classes, como o MapBiomas aplica a área mínima), só 3,7% da área de Z2
+  em nativa está em manchas abaixo de 0,54 ha, e 5,8% abaixo de 1,4 ha.
+- **Leitura:** a área mínima de mapeamento do MapBiomas explica no máximo cerca de 10% da vegetação nativa
+  detectada só pelo dNBR. O restante está em manchas grandes.
+- Por município (Wilcoxon pareado, com FDR), Z2 tem menos área em manchas pequenas que Z3: mediana de 17% contra 31%
+  abaixo de 0,54 ha e de 30% contra 63% abaixo de 1,4 ha (q < 0,001). Contra Z1 não há diferença (q ≥ 0,39).
+
+### 2.12 Proximidade de focos INPE do "excesso" do F10 (F12)
+Excesso = pixels de vegetação nativa sem fogo MapBiomas em jul–set com dNBR ≥ 0,27 (o mesmo conjunto do F10). A
+medida é a fração a até 1 km de algum foco INPE de jul–set do mesmo ano (arquivo estadual, satélite de referência).
+O controle é o mesmo número de pixels de vegetação nativa sem fogo MapBiomas, sorteados ao acaso no mesmo município,
+999 vezes.
+
+| | 2024 | 2023 |
+|---|---|---|
+| Área do excesso | 1.181 km² | 193 km² |
+| Focos INPE jul–set | 6.633 | 980 |
+| Excesso a ≤ 1 km de foco (agregado) | **17,7%** | 1,1% |
+| Controle (média; IC 95%) | 7,6% (7,6–7,7) | 0,9% (0,9–1,0) |
+| Razão excesso ÷ controle | **2,3** | 1,2 |
+| p (sorteio, unilateral) | 0,001 | 0,001 |
+| Mediana por município: excesso × controle | 44,5% × 14,1% | 0% × 0,3% |
+| Wilcoxon pareado por município | p < 0,001 | p = 0,71 |
+
+- **2024:** o excesso fica perto de focos 2,3 vezes mais do que o acaso, de forma consistente entre os municípios.
+  Parte do excesso é compatível com **fogo não mapeado pelo MapBiomas**.
+- **2023 (base fenológica):** quase não há diferença em relação ao controle (razão 1,2), e por município não há
+  diferença nenhuma (p = 0,71).
+- Mesmo em 2024, **82% do excesso está a mais de 1 km de qualquer foco**. Esse restante é compatível com o estresse da
+  seca ou com fogo que o satélite de referência não registrou. Este teste não separa esses dois casos.
+
+### 2.13 Regiões 6 e 7 da Mata Atlântica no MapBiomas Fogo (F13)
+- **O mecanismo** está no código oficial da Coleção 4 (`export_col4_masks-regions_lulc9.js`, repositório público
+  `mapbiomas/brazil-fire`). Nas regiões 6 e 7 da Mata Atlântica, o fogo é descartado sobre as classes 19, 20, 39 e
+  41 (lavouras temporárias, cana, soja e outras temporárias).
+- **Earth Engine:** o contorno das cenas da região 7 na coleção de trabalho do MapBiomas Fogo contém **Apiaí** e
+  **Barra do Chapéu**. Os dois estão entre os 11 sem agrupamento. Nenhuma cena da região 6 foi encontrada, e as cenas
+  da região 7 lidas vão de 1985 a 2012.
+- **Teste empírico:** 53 dos 63 municípios têm queima do MapBiomas sobre cana, então não estão sob a máscara. Os 10
+  restantes têm pouca ou nenhuma cana, e o teste não consegue descartá-los: Alumínio, Amparo, Apiaí, Barra do Chapéu,
+  Barra do Turvo, Guarulhos, Iporanga, Registro, Santana de Parnaíba e Suzano.
+- **A estratificação não muda** sem os municípios das regiões 6/7, nem sem os 2 do Earth Engine, nem sem os 10 do
+  teste empírico (recorte mais conservador):
+
+| Razão mediana (IC 95%) | Todos | Sem os 2 (Earth Engine) | Sem os 10 (teste empírico) |
+|---|---|---|---|
+| Nativa em Z3 | 0,29 (0,22–0,38) | 0,29 (0,22–0,38) | 0,29 (0,23–0,38) |
+| Cana em Z3 | 1,33 (1,18–1,49) | 1,34 (1,19–1,50) | 1,35 (1,26–1,50) |
+| Cana em Z2 | 1,33 (1,17–1,46) | 1,35 (1,18–1,50) | 1,39 (1,19–1,54) |
+| Nativa em Z2 | 0,89 (0,63–1,04) | 0,89 (0,70–1,04) | 0,89 (0,70–1,03) |
 
 ---
 
@@ -283,11 +364,13 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
 > (20,2% da área) é rara na zona exclusiva do MapBiomas (razão 0,29; IC 0,23–0,38) e mantém proporção próxima à do
 > município na zona exclusiva do dNBR (0,89; IC 0,63–1,04).
 >
-> O padrão se repete com a Cobertura de 2023, com o MapBiomas restrito a agosto e com a Coleção 5 do MapBiomas Fogo.
+> O padrão se repete com a Cobertura de 2023, com o MapBiomas restrito a agosto, com a Coleção 5 do MapBiomas Fogo e
+> sem os municípios sob a máscara de lavouras do MapBiomas Fogo. A área mínima de mapeamento explica no máximo cerca
+> de 10% da vegetação nativa detectada só pelo dNBR. Em 2024, a vegetação nativa com mudança espectral e sem fogo
+> mapeado ficou perto de focos de calor 2,3 vezes mais do que o acaso, o que não ocorreu em 2023.
 > Os 19 municípios da amostra incluídos no decreto estadual de emergência por incêndios (Decreto 68.805/2024)
-> formaram agrupamento, e nenhum dos 11 sem agrupamento foi incluído (Fisher p = 0,025). Em 16 desses 19, os eventos
-> caíram inteiramente na janela oficial de 4 a 24 de agosto, verificação que a resolução mensal do MapBiomas não
-> permite.
+> tiveram ao menos 8 focos em agosto e formaram agrupamento. Em 16 deles, os eventos caíram inteiramente na janela
+> oficial de 4 a 24 de agosto, verificação que a resolução mensal do MapBiomas não permite.
 >
 > Uma auditoria da comparação original mostrou que o teste de significância comparava o agrupamento ao dNBR. Refeito
 > contra o MapBiomas, nenhum município permanece significativo após correção para comparações múltiplas.
@@ -317,11 +400,17 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
 > e a correção de Benjamini–Hochberg.
 >
 > **Sensibilidades.** Foram testados a Cobertura de 2023; o MapBiomas restrito a agosto; o MapBiomas Fogo Coleção 5;
-> o limiar de dNBR 0,10; os raios de 0,5 a 3 km para o polígono; e um controle fenológico com o mesmo cálculo em
-> 2023.
+> o limiar de dNBR 0,10; os raios de 0,5 a 3 km para o polígono; a exclusão dos municípios sob a máscara de lavouras
+> das regiões 6 e 7 da Mata Atlântica do MapBiomas Fogo; e o Recall só com área MapBiomas de ao menos 16 pixels de
+> 30 m.
+>
+> **Origem da vegetação nativa só detectada pelo dNBR.** Fez-se um controle fenológico com o mesmo cálculo em 2023.
+> Mediu-se o tamanho das manchas (componentes conexos, 8-vizinhança) diante das áreas mínimas do MapBiomas Fogo
+> (0,54 e 1,4 ha). Mediu-se a proximidade (≤ 1 km) dos focos INPE de julho a setembro, contra um controle de 999
+> sorteios de pixels de vegetação nativa no mesmo município.
 >
 > **Referência externa.** Usou-se a lista de municípios do Decreto Estadual nº 68.805/2024, com os testes de Fisher e
-> Mann-Whitney.
+> Mann-Whitney. O volume de focos e a presença de agrupamento foram testados separadamente.
 >
 > **Reprodutibilidade.** Antes da análise, o notebook reproduziu exatamente os números da comparação original
 > (63/63 áreas, 52/52 polígonos, 52/52 p-valores). Ele está disponível publicamente.
@@ -345,9 +434,18 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
   0,20 × 0,21; Wilcoxon p = 0,36)."
 - "Na vegetação nativa sem fogo mapeado pelo MapBiomas, a fração de pixels acima do limiar foi de 2,4% em 2023
   (mediana por município) e de 9,4% em 2024."
-- "Os 19 municípios da amostra incluídos no Decreto Estadual nº 68.805/2024 formaram agrupamento de focos em agosto,
-  enquanto nenhum dos 11 sem agrupamento foi incluído (teste exato de Fisher, p = 0,025). Em 16 dos 19, os eventos do
-  agrupamento ocorreram inteiramente na janela oficial de 4 a 24 de agosto."
+- "Os 19 municípios da amostra incluídos no Decreto Estadual nº 68.805/2024 tiveram ao menos 8 focos em agosto
+  (Fisher p = 0,0014 para 8 focos ou mais) e formaram agrupamento. Entre municípios com esse volume de focos, todos
+  formaram agrupamento. Em 16 dos 19, os eventos do agrupamento ocorreram inteiramente na janela oficial de 4 a 24 de
+  agosto."
+- "A área mínima de mapeamento do MapBiomas Fogo explica pouco da vegetação nativa detectada apenas pelo dNBR: 6,2%
+  dessa área está em manchas menores que 0,54 ha e 9,9% em manchas menores que 1,4 ha. 65% está em manchas com mais
+  de 100 ha."
+- "Em 2024, 17,7% da vegetação nativa com dNBR ≥ 0,27 e sem fogo no MapBiomas estava a até 1 km de um foco INPE,
+  contra 7,6% esperados ao acaso (razão 2,3; p = 0,001). Em 2023 a razão foi de 1,2, sem diferença por município
+  (p = 0,71)."
+- "Excluir os municípios sob a máscara de lavouras das regiões 6 e 7 da Mata Atlântica do MapBiomas Fogo não altera
+  as razões de enriquecimento (vegetação nativa na zona exclusiva do MapBiomas: 0,29 com e sem eles)."
 - "Entre os municípios com agrupamento, nenhuma métrica de área ou concordância distinguiu os incluídos no decreto
   (q ≥ 0,94)."
 - "Contra o MapBiomas, o teste de permutação indicou p < 0,05 em 8 de 52 municípios (polígono recortado), nenhum
@@ -361,13 +459,20 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
    mudanças agrícolas. Z2 deve ser tratada como "mudança detectada, não confirmada como fogo", e não como "fogo que o
    MapBiomas perdeu".
    - O controle fenológico ajuda: em 2023, só ~2,5% da vegetação nativa sem fogo passou do limiar. Em 2024 foram
-     9,4% (mediana) e 17,8% (agregado). Esse excesso em 2024 é compatível com fogo não mapeado **ou** com o estresse
-     da seca extrema.
+     9,4% (mediana) e 17,8% (agregado).
+   - Não é efeito da área mínima do MapBiomas (F11): cerca de 90% dessa vegetação nativa está em manchas acima de
+     1,4 ha, e 65% em manchas acima de 100 ha.
+   - Parte parece fogo não mapeado (F12): em 2024, o excesso fica perto de focos 2,3 vezes mais do que o acaso, o que
+     não acontece em 2023. Mas 82% do excesso de 2024 está a mais de 1 km de qualquer foco, e isso é compatível com o
+     estresse da seca ou com fogo não registrado pelo satélite de referência.
+   - **Síntese:** a vegetação nativa só detectada pelo dNBR em 2024 mistura fogo não mapeado pelo MapBiomas e mudança
+     não ligada a fogo detectado. A proporção de cada um não é determinável com esses dados.
    - O limiar 0,10 amplia esse efeito: a nativa fica enriquecida em Z2.
    - A validação visual **não** amostrou Z2, e sim agrupamento − MapBiomas.
 3. **Resolução temporal e o decreto.** O agrupamento data cada evento em dias. O MapBiomas é mensal. A coincidência
    com a janela oficial do decreto (16/19 inteiramente dentro de 4–24/08) mostra uma informação que só o agrupamento
-   fornece. O decreto concorda com a **presença** de agrupamento, mas não com sua extensão. Isso é coerente com um
+   fornece. O decreto acompanha o **volume de focos** (8 ou mais em agosto), e não a extensão nem a qualidade do
+   agrupamento. Com o mesmo volume de focos, o agrupamento não acrescenta poder de separação. Isso é coerente com um
    ato administrativo que registra ocorrências, e não áreas.
 4. **Escolha do raio do polígono.** O Recall cresce com o raio (14% → 57%), mas a IoU tem máximo em 1 km. O raio de
    3 km favorece cobrir o MapBiomas, à custa da forma.
@@ -377,7 +482,11 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
 ### 3.6 Limitações (texto quase pronto)
 - O dNBR é um composto de mediana de julho × setembro: delimita a mudança, mas não a data.
 - As zonas "só dNBR" incluem colheita, outras mudanças não relacionadas a fogo e, em 2024, possivelmente estresse
-  hídrico (F10).
+  hídrico (F10). A proximidade de focos (F12) mostra que parte é fogo, mas não quanto.
+- O F12 usa só os focos do satélite de referência e uma distância fixa de 1 km. Fogo pequeno ou breve pode não ter
+  foco registrado.
+- O limite das regiões 6 e 7 do MapBiomas Fogo não é publicado. Ele foi inferido pelo contorno das cenas no Earth
+  Engine (2 municípios, região 7) e por um teste empírico conservador (10 municípios).
 - Cobertura e Fogo têm 30 m e foram reamostrados para 20 m.
 - A unidade amostral é o município (n ≤ 63). Os resultados são descritivos, sem inferência causal.
 - A amostra de 63 foi escolhida por anomalia de focos em agosto/2024 e por isso é enviesada para municípios com fogo.
@@ -396,7 +505,8 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
 | Figura 3 | `08_figuras/F3_mapa_pitangueiras_original.png` | Mapa-exemplo |
 | Tabela 1 | Seção 2.2 deste relatório | Enriquecimento resumido |
 | Tabela 2 | Seção 2.3 deste relatório | Sensibilidades |
-| Tabela 3 | Seção 2.10 a) e c) | Decreto × agrupamento e datas |
+| Tabela 3 | Seção 2.10 c) e f) | Decreto × volume de focos, agrupamento e datas |
+| Tabela 4 | Seções 2.11 e 2.12 | Origem da vegetação nativa só detectada pelo dNBR |
 | Suplementar | `criterio_recalculado_lado_a_lado.csv` | Revisão do critério |
 
 ---
@@ -407,7 +517,10 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
 - O resumo "55% agrícola / 24% fogo real / 19% inconclusivo / 2% nuvem" da validação visual. A origem não foi
   encontrada, e os arquivos atuais dão 65/12/20/3 (92 pontos) e 64/10/22/3 (98).
 - Que um método é "mais preciso", porque não há verdade de campo.
-- Que o decreto "valida" as áreas mapeadas. Ele só concorda com a presença de agrupamento.
+- Que o decreto "valida" as áreas mapeadas ou o agrupamento. Ele acompanha o volume de focos; o agrupamento não
+  acrescenta nada com o mesmo volume (F15).
+- Que a vegetação nativa só detectada pelo dNBR "é fogo" ou "é seca". Os dados mostram uma mistura das duas coisas,
+  sem proporção determinável (F12).
 - Que algum município é individualmente significativo contra o MapBiomas (nenhum sobrevive ao FDR).
 - Relação causal entre cultura e fogo.
 - Os p-valores antigos da Tabela como "significância contra o MapBiomas".
@@ -418,15 +531,15 @@ análise usa o valor calculado (14/19). A planilha não foi alterada; vale confe
 1. **Edital da 9ª edição:** falta saber o formato, o limite de palavras e as seções exigidas, para ajustar o texto.
 2. **Decidir com a orientadora:**
    - quanto espaço dar à revisão do critério (D4) e ao decreto;
-   - como interpretar o F10.
-3. **Conferir Lucélia na Tabela Final:** "Motivo" diz "recall<50%", mas o Recall calculado é 100%.
-4. **Revisar os rascunhos da Parte 3**, sobretudo os trechos marcados **[a discutir]**.
-5. **Juntar a branch `estratificacao-cobertura-etapa0` à `main`** do repositório.
+   - como apresentar a síntese F10/F11/F12 (fogo não mapeado + mudança sem fogo detectado).
+3. **Revisar os rascunhos da Parte 3**, sobretudo os trechos marcados **[a discutir]**.
+4. **Juntar a branch `estratificacao-cobertura-etapa0` à `main`** do repositório.
 
 ## Arquivos
 - **Drive:** `Vida acadêmica /Pesquisa_Cientifica_Fev26Out27/04_Resultados_dos_Codigos/estratificacao_cobertura_premio_mapbiomas/`
   - `RELATORIO.md`, CSVs e figuras;
   - `adendo4/RELATORIO_ADENDO4.md`;
-  - `e4_decreto_68805/RELATORIO_E4.md`.
+  - `e4_decreto_68805/RELATORIO_E4.md`;
+  - `adendo5/RELATORIO_ADENDO5.md`.
 - **Repositório:** `estratificacao_cobertura_premio_mapbiomas/` na branch `estratificacao-cobertura-etapa0`
   - notebooks, `ETAPA0_AUDITORIA.md` e este relatório.
