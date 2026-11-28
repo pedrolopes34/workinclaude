@@ -10,7 +10,7 @@
 #
 # - **F11** Tamanho de mancha (componentes conexos, 8-vizinhança) de Z1, Z2 e Z3 em vegetação nativa, 2024.
 # - **F12** Proximidade de focos INPE (≤ 1 km) do "excesso" do F10 × controle com sorteio (999), 2024 e 2023.
-# - **F13** Regiões 6 e 7 da Mata Atlântica do MapBiomas Fogo Col. 4 (máscara de cana): busca no ATBD.
+# - **F13** Regiões 6 e 7 da Mata Atlântica do MapBiomas Fogo Col. 4 (máscara de cana): Earth Engine + teste empírico.
 # - **F14** Recall só quando a área MapBiomas ≥ 16 pixels de 30 m (1,44 ha); critérios e decreto recontados.
 # - **F15** Decreto: volume de focos × presença de agrupamento.
 # - **RELATORIO_ADENDO5.md**.
@@ -40,6 +40,46 @@ if not (RAIZ_DRIVE / 'MyDrive').exists():
     drive.mount(str(RAIZ_DRIVE))   # só monta; nada é apagado
 MYDRIVE = RAIZ_DRIVE / 'MyDrive'
 
+# ---- Blindagem contra quedas do Drive (Errno 107 "Transport endpoint is not connected", 103, 5, 110...) ----
+# Na queda, remonta o Drive (só force_remount; nada é apagado) e tenta de novo, com espera crescente.
+import time, functools
+def _remontar():
+    try:
+        from google.colab import drive
+        drive.mount(str(RAIZ_DRIVE), force_remount=True)
+    except Exception as e:
+        print(f'  [Drive] remontagem falhou: {e}')
+
+def com_retentativa(fn, tentativas=6):
+    @functools.wraps(fn)
+    def _w(*a, **k):
+        for i in range(tentativas):
+            try:
+                return fn(*a, **k)
+            except (FileNotFoundError, IsADirectoryError, PermissionError):
+                # arquivo ausente de verdade → erro; Drive desmontado (MyDrive sumiu) → remonta e tenta de novo
+                if (RAIZ_DRIVE / 'MyDrive').exists() or i == tentativas - 1:
+                    raise
+                _remontar()
+            except OSError as e:
+                drive_caiu = getattr(e, 'errno', None) in (107, 103, 5, 110, 112, 116) or \
+                    'Transport endpoint' in str(e) or not (RAIZ_DRIVE / 'MyDrive').exists()
+                if not drive_caiu or i == tentativas - 1:   # ex.: raster inexistente → erro na hora, sem esperar
+                    raise
+                espera = min(5 * 2 ** i, 120)
+                print(f'  [Drive] {type(e).__name__}: {str(e)[:80]} — remontando e tentando de novo em {espera}s')
+                _remontar()
+                time.sleep(espera)
+    return _w
+
+pd.read_csv = com_retentativa(pd.read_csv)
+pd.DataFrame.to_csv = com_retentativa(pd.DataFrame.to_csv)
+pd.read_excel = com_retentativa(pd.read_excel)
+gpd.read_file = com_retentativa(gpd.read_file)
+Path.write_text = com_retentativa(Path.write_text)
+Path.read_text = com_retentativa(Path.read_text)
+Path.mkdir = com_retentativa(Path.mkdir)
+
 # ---- parâmetros (iguais aos do notebook principal) ----
 LIMIAR_DNBR = 0.27
 CRS_AREA_IGUAL = 'ESRI:102033'
@@ -50,7 +90,7 @@ N_SORTEIOS = 999
 SEMENTE = 42
 AREA_MIN_MB_KM2 = 16 * 30 * 30 / 1e6     # F14: 16 pixels de 30 m = 0,0144 km² (1,44 ha)
 # F13: municípios nas regiões 6/7 da Mata Atlântica (máscara de cana). Vazio = ainda não determinado (ver F13).
-F13_MUNICIPIOS_REGIOES_6_7 = []
+F13_MUNICIPIOS_REGIOES_6_7 = []   # deixe vazio: a lista é obtida na seção F13
 
 STATUS = {}
 
@@ -145,6 +185,7 @@ with etapa('0 Insumos comuns'):
     LABELS = list(MUN['label'])
     print(f'{len(LABELS)} municípios · códigos de vegetação nativa: {COD_NATIVA} · datas D5: {len(MESES_D5)}')
 
+@com_retentativa
 def ler_raster(caminho, banda=1):
     with rasterio.open(caminho) as s:
         return s.read(banda), s.profile.copy(), s.nodata
@@ -343,7 +384,11 @@ with etapa('F12 focos INPE jul–set (2023 e 2024)'):
     for ano in (2023, 2024):
         cam = achar(f'focos_br_sp_ref_{ano}.csv', obrigatorio=False)
         if cam is not None:
-            f = ler_focos_csv(cam)
+            import shutil
+            local = Path('/content') / cam.name if Path('/content').exists() else cam
+            if local != cam and not local.exists():
+                com_retentativa(shutil.copyfile)(cam, local)   # cópia de leitura; nada é apagado
+            f = ler_focos_csv(local)
             FONTE_FOCOS[ano] = f'estadual: {cam}'
         else:
             partes = []
@@ -449,79 +494,108 @@ with etapa('F12 resumo e controle (999 sorteios)'):
 
 # %% [markdown]
 # ## F13. Regiões 6 e 7 da Mata Atlântica (MapBiomas Fogo Col. 4, máscara de cana)
-# O limite dessas regiões não está em nenhum arquivo do projeto. Esta célula baixa o ATBD oficial da Coleção 4 e grava
-# os trechos que falam de regiões, cana e área mínima (`f13_trechos_atbd.txt`). Também procura no repositório público
-# de código do MapBiomas Fogo arquivos com "region" no nome (`f13_arquivos_regioes_github.txt`). Nada é presumido: com
-# esses trechos, a lista de municípios das regiões 6/7 é preenchida em `F13_MUNICIPIOS_REGIOES_6_7` (topo do notebook)
-# e a estratificação é refeita sem eles na célula seguinte.
+# **O que a máscara faz (código oficial):** no script de pós-classificação da Coleção 4
+# (`github.com/mapbiomas/brazil-fire`, `collection_04/03-post_classification/00-annual_classification/
+# export_col4_masks-regions_lulc9.js`, função `applyBiomeMask`), nas regiões `6` e `7` da Mata Atlântica o fogo é
+# descartado sobre as classes **19, 20, 39 e 41** da Cobertura Col. 9 (lavouras temporárias, cana, soja e outras
+# temporárias; para 2024 usa a cobertura de 2023). O limite das regiões não está publicado no repositório.
+#
+# **Como os 63 são classificados (sem presumir nada):**
+# 1. **Earth Engine:** tenta ler as cenas por região da coleção de trabalho citada no script
+#    (`Colecao4_fogo_no_mask`, nomes `MATA_ATLANTICA-<ano>-r6` / `-r7`) e cruzar o contorno delas com os municípios.
+#    Se a coleção não for pública, o passo registra isso e segue.
+# 2. **Teste empírico (sempre roda):** num município das regiões 6/7, o MapBiomas não pode ter área queimada sobre
+#    essas classes. Mede-se a % da área MapBiomas (Z1∪Z3, Cobertura 2023) sobre as classes 19/20/39/41 e a área
+#    queimada sobre cana. Município com queima MapBiomas sobre cana não está sob a máscara. Município **sem nenhuma
+#    queima sobre cana** fica como "possível região 6/7" (o teste não consegue descartá-lo).
+#
+# A estratificação é refeita **sem** os municípios das regiões 6/7 (lista do Earth Engine, se houver; senão, sem os
+# "possíveis" do teste empírico, que é o recorte mais conservador).
 
 # %%
-URL_ATBD = 'https://brasil.mapbiomas.org/wp-content/uploads/sites/4/2025/06/ATBD-MapBiomas-Fogo-Colecao-4.pdf'
-with etapa('F13 ATBD: trechos sobre regiões, cana e área mínima'):
-    import urllib.request
-    from pypdf import PdfReader
-    pdf = A5 / 'ATBD-MapBiomas-Fogo-Colecao-4.pdf'
-    if not pdf.exists():
-        urllib.request.urlretrieve(URL_ATBD, pdf)
-    rd = PdfReader(str(pdf))
-    rx = re.compile(r'regi(ão|ao|on|ões|oes)\s*\d|regions?\s*\d|sugar\s*cane|sugarcane|cana|minimum (mapping )?area|'
-                    r'área mínima|0[.,]54\s*ha|1[.,]4\s*ha|mask', re.I)
-    trechos = []
-    for i, pg in enumerate(rd.pages, 1):
-        txt = pg.extract_text() or ''
-        for m in rx.finditer(txt):
-            a, b = max(0, m.start() - 400), min(len(txt), m.end() + 400)
-            trechos.append(f'--- página {i} ---\n{txt[a:b]}\n')
-    vistos, uni = set(), []
-    for t in trechos:
-        if t not in vistos:
-            vistos.add(t); uni.append(t)
-    (A5 / 'f13_trechos_atbd.txt').write_text(f'Fonte: {URL_ATBD}\n{len(rd.pages)} páginas\n\n' + '\n'.join(uni),
-                                             encoding='utf-8')
-    print(f'  ATBD: {len(rd.pages)} páginas, {len(uni)} trechos gravados em f13_trechos_atbd.txt')
+CLASSES_MASCARA_R67 = [19, 20, 39, 41]
+COLECAO_IPAM = 'projects/ee-geomapeamentoipam/assets/MAPBIOMAS_FOGO/COLECAO_4/Colecao4_fogo_no_mask'
+GEE_PROJECT = 'concrete-bloom-374223'
+F13_GEE = None
+with etapa('F13 Earth Engine: contorno das regiões 6/7'):
+    import ee
+    try:
+        ee.Initialize(project=GEE_PROJECT)
+    except Exception:
+        ee.Authenticate()
+        ee.Initialize(project=GEE_PROJECT)
+    ativos, token = [], None
+    while True:
+        r = ee.data.listAssets({'parent': COLECAO_IPAM, 'pageToken': token} if token else {'parent': COLECAO_IPAM})
+        ativos += [a['id'] for a in r.get('assets', [])]
+        token = r.get('nextPageToken')
+        if not token:
+            break
+    alvo = [a for a in ativos if re.search(r'MATA_ATLANTICA-\d{4}-r[67]$', a.split('/')[-1])]
+    if not alvo:
+        raise RuntimeError(f'coleção lida ({len(ativos)} cenas), mas sem cenas MATA_ATLANTICA-*-r6/r7')
+    pref = [a for a in alvo if '-2024-' in a] or alvo
+    fc = ee.FeatureCollection([ee.Feature(ee.Geometry(mapping(g)), {'label': l}) for l, g in G_MUN.geometry.items()])
+    lin = []
+    for a in pref:
+        reg = a.split('-')[-1]
+        dentro = fc.filterBounds(ee.Image(a).geometry()).aggregate_array('label').getInfo()
+        lin += [{'cena': a.split('/')[-1], 'regiao': reg, 'label': l} for l in dentro]
+    F13_GEE = pd.DataFrame(lin, columns=['cena', 'regiao', 'label'])
+    F13_GEE.to_csv(A5 / 'f13_municipios_nas_regioes_6_7_gee.csv', index=False)
+    print(f'  {len(pref)} cenas r6/r7; municípios dentro: {sorted(F13_GEE["label"].unique())}')
 
-with etapa('F13 repositório de código do MapBiomas Fogo: arquivos de regiões'):
-    import urllib.request
-    achados = []
-    for repo in ['mapbiomas-brazil/fire', 'mapbiomas/brazil-fire']:
-        for ramo in ['main', 'master']:
-            try:
-                with urllib.request.urlopen(f'https://api.github.com/repos/{repo}/git/trees/{ramo}?recursive=1',
-                                            timeout=30) as r:
-                    arv = json.loads(r.read())
-                achados += [f'{repo}@{ramo}: {x["path"]}' for x in arv.get('tree', [])
-                            if re.search(r'region|regiao|regioes|mask|cana|sugar', x['path'], re.I)]
-                break
-            except Exception as e:
-                achados.append(f'{repo}@{ramo}: não acessível ({type(e).__name__})')
-    (A5 / 'f13_arquivos_regioes_github.txt').write_text('\n'.join(achados), encoding='utf-8')
-    print('\n'.join(achados[:40]))
+F13_EMP = None
+with etapa('F13 teste empírico: queima MapBiomas sobre as classes mascaradas'):
+    tz = pd.read_csv(OUT / 'tabela_zonas_por_municipio.csv')
+    tz = tz[(tz['cenario'] == 'sens_cobertura_2023') & ((tz['label'] != 'Pitangueiras') | (tz['versao_dnbr'] == 'original'))]
+    mbz, bz = tz[tz['zona'].isin(['Z1', 'Z3'])], tz[tz['zona'] == 'B']
+    a = mbz.groupby('label')['area_km2'].sum()
+    b = bz.groupby('label')['area_km2'].sum()
+    soma = lambda d, cods: d[d['classe_codigo'].isin(cods)].groupby('label')['area_km2'].sum()
+    F13_EMP = pd.DataFrame({'area_mb_km2': a, 'area_mb_classes_mascaradas_km2': soma(mbz, CLASSES_MASCARA_R67),
+                            'area_mb_sobre_cana_km2': soma(mbz, [20]),
+                            'pct_municipio_classes_mascaradas': 100 * soma(bz, CLASSES_MASCARA_R67) / b}).reindex(b.index).fillna(0)
+    F13_EMP['pct_mb_em_classes_mascaradas'] = 100 * F13_EMP['area_mb_classes_mascaradas_km2'] / F13_EMP['area_mb_km2'].replace(0, np.nan)
+    F13_EMP['classificacao'] = np.where(F13_EMP['area_mb_sobre_cana_km2'] > 0,
+                                        'fora da máscara (MapBiomas queima sobre cana)',
+                                        'possível região 6/7 (nenhuma queima MapBiomas sobre cana)')
+    F13_EMP = F13_EMP.reset_index().rename(columns={'index': 'label'}).sort_values('area_mb_sobre_cana_km2')
+    F13_EMP.to_csv(A5 / 'f13_teste_empirico_mascara.csv', index=False)
+    print(F13_EMP['classificacao'].value_counts().to_string())
+    print(F13_EMP[F13_EMP['area_mb_sobre_cana_km2'] == 0].round(3).to_string(index=False))
 
 with etapa('F13 estratificação sem os municípios das regiões 6/7'):
-    if not F13_MUNICIPIOS_REGIOES_6_7:
-        STATUS['F13 estratificação sem os municípios das regiões 6/7'] = (
-            'aguardando', 'lista das regiões 6/7 ainda não determinada (ver f13_trechos_atbd.txt)')
-        print('  Lista vazia: aguardando a leitura dos trechos do ATBD. Nada calculado.')
+    if F13_MUNICIPIOS_REGIOES_6_7:
+        excl, origem = set(F13_MUNICIPIOS_REGIOES_6_7), 'lista informada no topo do notebook'
+    elif F13_GEE is not None:
+        excl, origem = set(F13_GEE['label']), 'contorno das cenas r6/r7 no Earth Engine'
+    elif F13_EMP is not None:
+        excl = set(F13_EMP.loc[F13_EMP['area_mb_sobre_cana_km2'] == 0, 'label'])
+        origem = 'teste empírico (municípios sem queima MapBiomas sobre cana; recorte conservador)'
     else:
-        excl = {norm_nome(m) for m in F13_MUNICIPIOS_REGIOES_6_7}
-        e = pd.read_csv(OUT / '05_zonas' / 'enriquecimento_por_municipio.csv')
-        e = e[(e['cenario'] == 'principal') & e['zona'].isin(['Z1', 'Z2', 'Z3', 'Z4'])]
-        rng = np.random.default_rng(SEMENTE)
-        lin = []
-        for versao, d0 in [('todos', e), ('sem regiões 6/7', e[~e['label'].map(norm_nome).isin(excl)])]:
-            for (z, g), d in d0.groupby(['zona', 'grupo']):
-                rz = d['razao_enriquecimento'].dropna().to_numpy()
-                if len(rz) < 3:
-                    continue
-                boot = np.median(rng.choice(rz, (10000, len(rz)), replace=True), axis=1)
-                dif = (d['pct_zona'] - d['pct_B']).dropna()
-                p = stats.wilcoxon(dif, zero_method='wilcox').pvalue if (dif != 0).sum() >= 5 else np.nan
-                lin.append({'versao': versao, 'zona': z, 'grupo': g, 'n_municipios': len(rz),
-                            'mediana_razao': np.median(rz), 'ic95_inf': np.percentile(boot, 2.5),
-                            'ic95_sup': np.percentile(boot, 97.5), 'p_wilcoxon': p})
-        F13_RES = pd.DataFrame(lin)
-        F13_RES.to_csv(A5 / 'f13_enriquecimento_sem_regioes_6_7.csv', index=False)
-        print(F13_RES[F13_RES['grupo'].isin(['Cana-de-açúcar', 'Vegetação nativa'])].round(3).to_string(index=False))
+        raise RuntimeError('nenhuma das duas fontes da lista funcionou')
+    (A5 / 'f13_lista_excluida.txt').write_text(f'Origem: {origem}\n' + '\n'.join(sorted(excl)), encoding='utf-8')
+    print(f'  Excluídos ({len(excl)}; {origem}): {", ".join(sorted(excl)) or "nenhum"}')
+    e = pd.read_csv(OUT / '05_zonas' / 'enriquecimento_por_municipio.csv')
+    e = e[(e['cenario'] == 'principal') & e['zona'].isin(['Z1', 'Z2', 'Z3', 'Z4'])]
+    rng = np.random.default_rng(SEMENTE)
+    lin = []
+    for versao, d0 in [('todos', e), ('sem regiões 6/7', e[~e['label'].isin(excl)])]:
+        for (z, g), d in d0.groupby(['zona', 'grupo']):
+            rz = d['razao_enriquecimento'].dropna().to_numpy()
+            if len(rz) < 3:
+                continue
+            boot = np.median(rng.choice(rz, (10000, len(rz)), replace=True), axis=1)
+            dif = (d['pct_zona'] - d['pct_B']).dropna()
+            p = stats.wilcoxon(dif, zero_method='wilcox').pvalue if (dif != 0).sum() >= 5 else np.nan
+            lin.append({'versao': versao, 'zona': z, 'grupo': g, 'n_municipios': len(rz),
+                        'mediana_razao': np.median(rz), 'ic95_inf': np.percentile(boot, 2.5),
+                        'ic95_sup': np.percentile(boot, 97.5), 'p_wilcoxon': p})
+    F13_RES = pd.DataFrame(lin)
+    F13_RES['origem_da_lista'] = origem
+    F13_RES.to_csv(A5 / 'f13_enriquecimento_sem_regioes_6_7.csv', index=False)
+    print(F13_RES[F13_RES['grupo'].isin(['Cana-de-açúcar', 'Vegetação nativa'])].round(3).to_string(index=False))
 
 # %% [markdown]
 # ## F14. Recall só quando a área MapBiomas ≥ 16 pixels de 30 m (1,44 ha)
@@ -631,7 +705,9 @@ with etapa('Relatório'):
          'pixels sorteados sem reposição entre os de nativa sem fogo MapBiomas com dNBR válido, no mesmo município, 999 '
          'vezes, semente 42 (gerado pela hipergeométrica, equivalente exato). Distância euclidiana na grade do dNBR, com '
          'margem de 1 km. Focos INPE jul–set do ano (satélite de referência).\n'
-         '- F13: limite das regiões 6/7 buscado no ATBD oficial e no repositório de código; nenhuma lista presumida.\n'
+         '- F13: máscara confirmada no código oficial (export_col4_masks-regions_lulc9.js, applyBiomeMask: regiões 6/7 da '
+         'Mata Atlântica descartam fogo sobre as classes 19/20/39/41). Lista dos municípios: contorno das cenas r6/r7 no '
+         'Earth Engine, se acessível; senão, teste empírico (sem queima MapBiomas sobre cana = possível região 6/7).\n'
          f'- F14: Recall avaliável se área MapBiomas (Tabela, agosto, Col. 4) ≥ 16 × 900 m² = {AREA_MIN_MB_KM2} km².\n'
          '- F15: k = menor nº de focos de ago/24 entre os municípios do decreto (Tabela Final).\n',
          '## Status\n' + md_tabela(pd.DataFrame([{'etapa': k, 'status': s, 'detalhe': x} for k, (s, x) in STATUS.items()]))]
@@ -642,10 +718,10 @@ with etapa('Relatório'):
     R.append(secao('F12 Proximidade de focos (≤ 1 km): excesso × controle',
                    lambda: md_tabela(ler('f12_proximidade_focos_resumo.csv').set_index('ano').T.reset_index()
                                      .rename(columns={'index': 'medida'}), 3)))
-    R.append(secao('F13 Regiões 6/7', lambda: (
-        md_tabela(ler('f13_enriquecimento_sem_regioes_6_7.csv'), 3) if (A5 / 'f13_enriquecimento_sem_regioes_6_7.csv').exists()
-        else 'Lista das regiões 6/7 ainda não determinada. Trechos do ATBD em `f13_trechos_atbd.txt`; arquivos do '
-             'repositório em `f13_arquivos_regioes_github.txt`.\n')))
+    R.append(secao('F13 Teste empírico da máscara (Z1∪Z3, Cobertura 2023)', lambda: md_tabela(ler('f13_teste_empirico_mascara.csv'), 3)))
+    R.append(secao('F13 Municípios excluídos', lambda: (A5 / 'f13_lista_excluida.txt').read_text(encoding='utf-8').replace('\n', ', ', 1).replace('\n', ', ') + '\n'))
+    R.append(secao('F13 Enriquecimento com e sem os municípios das regiões 6/7', lambda: md_tabela(
+        ler('f13_enriquecimento_sem_regioes_6_7.csv').drop(columns='origem_da_lista'), 3)))
     R.append(secao('F14 Recall não avaliável (com agrupamento)', lambda: md_tabela(ler('f14_recall_nao_avaliavel.csv'), 4)))
     R.append(secao('F14 Positivos e decreto', lambda: md_tabela(ler('f14_positivos_e_decreto.csv'), 4)))
     R.append(secao('F14 Municípios que mudaram', lambda: md_tabela(ler('f14_municipios_que_mudaram.csv'), 3)))
